@@ -1,0 +1,140 @@
+{
+  "namespace": "com.stitch80.processing.avro",
+  "type": "record",
+  "name": "EnrichedKlineEvent",
+  "doc": "Kline enriched with technical indicators and trading signals",
+  "fields": [
+    {
+      "name": "symbol",
+      "type": "string",
+      "doc": "Trading pair, e.g. BTCUSDT"
+    },
+    {
+      "name": "interval",
+      "type": "string",
+      "doc": "Kline interval, e.g. 1m, 5m, 1h"
+    },
+    {
+      "name": "openTime",
+      "type": "long",
+      "doc": "Kline open time (ms since epoch)"
+    },
+    {
+      "name": "closeTime",
+      "type": "long",
+      "doc": "Kline close time (ms since epoch)"
+    },
+    {
+      "name": "open",
+      "type": "string",
+      "doc": "Open price"
+    },
+    {
+      "name": "high",
+      "type": "string",
+      "doc": "High price"
+    },
+    {
+      "name": "low",
+      "type": "string",
+      "doc": "Low price"
+    },
+    {
+      "name": "close",
+      "type": "string",
+      "doc": "Close price"
+    },
+    {
+      "name": "baseVolume",
+      "type": "string",
+      "doc": "Base asset volume"
+    },
+    {
+      "name": "quoteVolume",
+      "type": "string",
+      "doc": "Quote asset volume"
+    },
+    {
+      "name": "numberOfTrades",
+      "type": "long",
+      "doc": "Number of trades in this kline"
+    },
+    {
+      "name": "rsi",
+      "type": ["null", "double"],
+      "default": null,
+      "doc": "Relative Strength Index (14-period)"
+    },
+    {
+      "name": "stochK",
+      "type": ["null", "double"],
+      "default": null,
+      "doc": "Stochastic K (smoothed)"
+    },
+    {
+      "name": "stochD",
+      "type": ["null", "double"],
+      "default": null,
+      "doc": "Stochastic D (SMA of K)"
+    },
+    {
+      "name": "ao",
+      "type": ["null", "double"],
+      "default": null,
+      "doc": "Awesome Oscillator (SMA5 - SMA34 of hl2)"
+    },
+    {
+      "name": "ema20",
+      "type": ["null", "double"],
+      "default": null,
+      "doc": "Exponential Moving Average (20-period)"
+    },
+    {
+      "name": "ema50",
+      "type": ["null", "double"],
+      "default": null,
+      "doc": "Exponential Moving Average (50-period)"
+    },
+    {
+      "name": "signal",
+      "type": ["null", "string"],
+      "default": null,
+      "doc": "Trading signal: BUY, SELL, or null"
+    },
+    {
+      "name": "signalType",
+      "type": ["null", "string"],
+      "default": null,
+      "doc": "Signal origin: DIVERGENCE, MOMENTUM, HIDDEN_DIVERGENCE, or null"
+    },
+    {
+      "name": "bullishDivergence",
+      "type": "boolean",
+      "default": false,
+      "doc": "Regular bullish divergence detected at this candle"
+    },
+    {
+      "name": "bearishDivergence",
+      "type": "boolean",
+      "default": false,
+      "doc": "Regular bearish divergence detected at this candle"
+    },
+    {
+      "name": "hiddenBullishDivergence",
+      "type": "boolean",
+      "default": false,
+      "doc": "Hidden bullish divergence detected at this candle"
+    },
+    {
+      "name": "hiddenBearishDivergence",
+      "type": "boolean",
+      "default": false,
+      "doc": "Hidden bearish divergence detected at this candle"
+    },
+    {
+      "name": "processingTime",
+      "type": "long",
+      "doc": "When this record was processed (ms since epoch)"
+    }
+  ]
+}
