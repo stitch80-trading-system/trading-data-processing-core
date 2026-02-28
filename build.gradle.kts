@@ -58,8 +58,12 @@ dependencies {
     testImplementation(libs.mockk)
     testImplementation(libs.assertj)
 
+    // Database (backtest integration tests)
+    testImplementation("org.postgresql:postgresql:42.7.4")
+
     // Runtime-only
     testRuntimeOnly(libs.junit.engine)
+    testRuntimeOnly("org.junit.platform:junit-platform-launcher")
 }
 
 kotlin {

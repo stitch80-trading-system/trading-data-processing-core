@@ -96,6 +96,12 @@
       "doc": "Exponential Moving Average (50-period)"
     },
     {
+      "name": "atr",
+      "type": ["null", "double"],
+      "default": null,
+      "doc": "Average True Range (14-period)"
+    },
+    {
       "name": "signal",
       "type": ["null", "string"],
       "default": null,
@@ -106,6 +112,42 @@
       "type": ["null", "string"],
       "default": null,
       "doc": "Signal origin: DIVERGENCE, MOMENTUM, HIDDEN_DIVERGENCE, or null"
+    },
+    {
+      "name": "slStrategy",
+      "type": ["null", "string"],
+      "default": null,
+      "doc": "Stop-loss strategy: NONE, FIXED_PCT, ATR, TIME_DECAY, or null (no signal)"
+    },
+    {
+      "name": "slPct",
+      "type": ["null", "double"],
+      "default": null,
+      "doc": "Stop-loss distance as percentage from entry price"
+    },
+    {
+      "name": "slPrice",
+      "type": ["null", "double"],
+      "default": null,
+      "doc": "Initial stop-loss price level"
+    },
+    {
+      "name": "tp1Price",
+      "type": ["null", "double"],
+      "default": null,
+      "doc": "Take-profit level 1 price (conservative target)"
+    },
+    {
+      "name": "tp2Price",
+      "type": ["null", "double"],
+      "default": null,
+      "doc": "Take-profit level 2 price (standard target)"
+    },
+    {
+      "name": "tp3Price",
+      "type": ["null", "double"],
+      "default": null,
+      "doc": "Take-profit level 3 price (extended target)"
     },
     {
       "name": "bullishDivergence",

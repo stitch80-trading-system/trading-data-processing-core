@@ -41,6 +41,10 @@ data class IndicatorState(
     var aoValue: Double = Double.NaN,
     var aoPrevValue: Double = Double.NaN,
 
+    // ATR state — rolling window of True Range values for SMA-based ATR
+    var atrTrBuffer: MutableList<Double> = mutableListOf(),
+    var atrValue: Double = Double.NaN,
+
     // Pivot tracking state
     // Buffer of recent candles for pivot detection (size = pivotLeft + pivotRight + 1)
     var pivotCandleBuffer: MutableList<CandleSnapshot> = mutableListOf(),
@@ -64,11 +68,21 @@ data class IndicatorState(
     var setupBuyStart: Long = -1,
     var setupBuyExpiry: Long = -1,
     var aoSeenBuy: Boolean = false,
+    var setupBuyTrigger: String = "",   // "DIVERGENCE", "HIDDEN_DIVERGENCE", or "MOMENTUM"
     var setupSellStart: Long = -1,
     var setupSellExpiry: Long = -1,
     var aoSeenSell: Boolean = false,
+    var setupSellTrigger: String = "",  // "DIVERGENCE", "HIDDEN_DIVERGENCE", or "MOMENTUM"
     var lastBuyBar: Long = -1,
     var lastSellBar: Long = -1,
+    var lastSignalBar: Long = -1,      // any signal (BUY or SELL) — for cross-direction cooldown
+
+    // Pending HTF veto: when a signal fires but gets vetoed by the higher-timeframe
+    // filter, we defer it here and re-check on each subsequent bar until the HTF
+    // condition clears or the original setup window expires.
+    var pendingVetoSignal: String? = null,       // "BUY" or "SELL"
+    var pendingVetoSignalType: String? = null,   // "DIVERGENCE", "HIDDEN_DIVERGENCE", "MOMENTUM"
+    var pendingVetoExpiry: Long = -1,            // barIndex at which the deferred signal expires
 
     // Momentum rebound tracking — rolling min/max of RSI over lookback
     var rsiReboundBuffer: MutableList<Double> = mutableListOf(),

@@ -49,10 +49,21 @@ object EnrichedRecordBuilder {
         record.put("ao", if (state.aoValue.isNaN()) null else state.aoValue)
         record.put("ema20", if (state.ema20.isNaN()) null else state.ema20)
         record.put("ema50", if (state.ema50.isNaN()) null else state.ema50)
+        record.put("atr", if (state.atrValue.isNaN()) null else state.atrValue)
 
         // Signals
         record.put("signal", signal.signal)
         record.put("signalType", signal.signalType)
+
+        // Stop-loss parameters (only populated when signal is present)
+        record.put("slStrategy", signal.slStrategy)
+        record.put("slPct", signal.slPct)
+        record.put("slPrice", signal.slPrice)
+
+        // Take-profit target levels (only populated when signal is present)
+        record.put("tp1Price", signal.tp1Price)
+        record.put("tp2Price", signal.tp2Price)
+        record.put("tp3Price", signal.tp3Price)
 
         // Divergences
         record.put("bullishDivergence", divergence.bullishDivergence)

@@ -1,8 +1,11 @@
 package com.stitch80.processing
 
 import com.stitch80.processing.config.AppConfig
+import com.stitch80.processing.config.HtfVetoConfig
+import com.stitch80.processing.config.SignalConfig
 import com.stitch80.processing.health.HealthServer
 import com.stitch80.processing.metrics.MetricsServer
+import com.stitch80.processing.serialization.CandleTimestampExtractor
 import com.stitch80.processing.state.IndicatorStateSerde
 import com.stitch80.processing.topology.IndicatorProcessor
 import mu.KotlinLogging
@@ -23,7 +26,8 @@ fun main() {
     logger.info { "Starting trading-data-processing-core..." }
 
     val config = AppConfig.load()
-    logger.info { "Configuration loaded. Signal mode: ${config.signal.mode}" }
+    logger.info { "Configuration loaded. Default signal mode: ${config.signal.mode}" }
+    logConfigOverrides(config)
 
     // Build topology using the Processor API
     val topology = buildTopology(config)
@@ -72,6 +76,38 @@ fun main() {
     latch.await()
 }
 
+private fun logConfigOverrides(config: AppConfig) {
+    if (config.signalOverrides.isEmpty()) {
+        logger.info { "No signal overrides configured." }
+        return
+    }
+    config.signalOverrides.forEach { (key, cfg) ->
+        val extras = buildOverrideExtras(cfg)
+        val extraStr = if (extras.isNotEmpty()) ", ${extras.joinToString(", ")}" else ""
+        logger.info {
+            "Signal override [$key]: stochK=${cfg.stochTrigger.buyKMax}/${cfg.stochTrigger.sellKMin}, " +
+                    "rsi=${cfg.momentum.buyRsiMax}/${cfg.momentum.sellRsiMin}, " +
+                    "cooldown=${cfg.stochTrigger.cooldownBars}, " +
+                    "globalCD=${cfg.stochTrigger.globalCooldownBars}$extraStr"
+        }
+    }
+}
+
+private fun buildOverrideExtras(cfg: SignalConfig): List<String> = buildList {
+    if (cfg.maxEmaGapPct > 0) add("emaGap=${cfg.maxEmaGapPct}%")
+    if (cfg.htfVeto.enabled) add(formatHtfVetoExtra(cfg.htfVeto))
+}
+
+private fun formatHtfVetoExtra(veto: HtfVetoConfig): String {
+    val sellParts = buildList {
+        if (veto.sellHtfStochKMax < 100) add("stochK≤${veto.sellHtfStochKMax}")
+        if (veto.sellHtfRsiMax < 100) add("RSI≤${veto.sellHtfRsiMax}")
+    }
+    return "htfVeto=${veto.higherInterval}" +
+            "[BUY:RSI ${veto.buyHtfRsiMin}-${veto.buyHtfRsiMax}, " +
+            "SELL:${sellParts.joinToString("/")}]"
+}
+
 private const val INDICATOR_PROCESSOR_NAME = "indicator-processor"
 
 /**
@@ -90,7 +126,14 @@ private fun buildTopology(config: AppConfig): Topology {
         Stores.persistentKeyValueStore(IndicatorProcessor.STATE_STORE_NAME),
         Serdes.String(),
         IndicatorStateSerde()
-    ).withLoggingEnabled(emptyMap())  // changelog topic for fault tolerance
+    ).withLoggingEnabled(mapOf(
+        // Use broker append-time for changelog records. With CandleTimestampExtractor,
+        // record timestamps are historical candle close times (potentially years in the past).
+        // Kafka 4.0 rejects CreateTime records outside the configured tolerance window.
+        // The changelog doesn't need event-time semantics — LogAppendTime avoids validation
+        // issues while preserving correct compaction behavior.
+        "message.timestamp.type" to "LogAppendTime"
+    ))
 
     topology.addStateStore(stateStoreBuilder)
 
@@ -101,7 +144,11 @@ private fun buildTopology(config: AppConfig): Topology {
             pattern.replace(".", "\\.").replace("*", ".*")
         }
 
+    // Use candle closeTime as record timestamp so records are processed in
+    // chronological order across intervals — critical for HTF veto state lookups.
     topology.addSource(
+        Topology.AutoOffsetReset.EARLIEST,
+        CandleTimestampExtractor(),
         "kline-source",
         Pattern.compile(regexPattern)
     )
@@ -137,6 +184,7 @@ private fun buildStreamsProperties(config: AppConfig): Properties {
     props[StreamsConfig.COMMIT_INTERVAL_MS_CONFIG] = config.kafka.commitIntervalMs
     props[StreamsConfig.STATESTORE_CACHE_MAX_BYTES_CONFIG] = config.kafka.cacheMaxBytes
     props[StreamsConfig.STATE_DIR_CONFIG] = config.kafka.stateDir
+    props["metadata.max.age.ms"] = config.kafka.metadataMaxAgeMs
 
     // Avro SerDes with Schema Registry
     props["schema.registry.url"] = config.kafka.schemaRegistryUrl

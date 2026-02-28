@@ -1,15 +1,17 @@
 package com.stitch80.processing.topology
 
 import com.stitch80.processing.config.AppConfig
+import com.stitch80.processing.config.DirectionalStopLossConfig
+import com.stitch80.processing.config.SignalConfig
+import com.stitch80.processing.config.TpLevelConfig
 import com.stitch80.processing.divergence.DivergenceDetector
+import com.stitch80.processing.divergence.DivergenceResult
 import com.stitch80.processing.divergence.PivotDetector
-import com.stitch80.processing.indicator.AoCalculator
-import com.stitch80.processing.indicator.EmaCalculator
-import com.stitch80.processing.indicator.RsiCalculator
-import com.stitch80.processing.indicator.StochasticCalculator
+import com.stitch80.processing.indicator.*
 import com.stitch80.processing.serialization.CandleInput
 import com.stitch80.processing.serialization.KlineMapper
 import com.stitch80.processing.signal.SignalDetector
+import com.stitch80.processing.signal.SignalResult
 import com.stitch80.processing.state.CandleSnapshot
 import com.stitch80.processing.state.IndicatorState
 import mu.KotlinLogging
@@ -18,6 +20,7 @@ import org.apache.kafka.streams.processor.api.Processor
 import org.apache.kafka.streams.processor.api.ProcessorContext
 import org.apache.kafka.streams.processor.api.Record
 import org.apache.kafka.streams.state.KeyValueStore
+import kotlin.math.abs
 
 private val logger = KotlinLogging.logger {}
 
@@ -37,14 +40,36 @@ class IndicatorProcessor(
     private lateinit var context: ProcessorContext<String, GenericRecord>
     private lateinit var stateStore: KeyValueStore<String, IndicatorState>
 
-    // Calculators (stateless — configuration only)
+    // Calculators (stateless — configuration only, shared across all intervals)
     private val rsiCalc = RsiCalculator(appConfig.indicators.rsi)
     private val emaCalc = EmaCalculator(appConfig.indicators.ema)
     private val stochCalc = StochasticCalculator(appConfig.indicators.stochastic)
     private val aoCalc = AoCalculator(appConfig.indicators.ao)
-    private val pivotDetector = PivotDetector(appConfig.signal.divergence)
-    private val divergenceDetector = DivergenceDetector(appConfig.signal)
-    private val signalDetector = SignalDetector(appConfig.signal)
+    private val atrCalc = AtrCalculator(appConfig.indicators.atr)
+
+    /**
+     * Per-interval signal detectors. Each interval may have its own SignalConfig
+     * (via HOCON overrides), so we lazily create detector instances per interval.
+     */
+    private data class IntervalDetectors(
+        val signalConfig: SignalConfig,
+        val pivotDetector: PivotDetector,
+        val divergenceDetector: DivergenceDetector,
+        val signalDetector: SignalDetector
+    )
+
+    private val detectorsByKey = mutableMapOf<String, IntervalDetectors>()
+
+    private fun detectorsFor(symbol: String, interval: String): IntervalDetectors =
+        detectorsByKey.computeIfAbsent("$symbol:$interval") {
+            val cfg = appConfig.signalConfigFor(symbol, interval)
+            IntervalDetectors(
+                signalConfig = cfg,
+                pivotDetector = PivotDetector(cfg.divergence),
+                divergenceDetector = DivergenceDetector(cfg),
+                signalDetector = SignalDetector(cfg)
+            )
+        }
 
     companion object {
         const val STATE_STORE_NAME = "indicator-state"
@@ -89,10 +114,16 @@ class IndicatorProcessor(
         // AO
         aoCalc.calculate(candle.high, candle.low, state)
 
+        // ATR (uses state.rsiPrevClose which is set by RSI calculator above)
+        atrCalc.calculate(candle.high, candle.low, state)
+
+        // Resolve per-symbol:interval detectors (lazily created, uses config overrides)
+        val detectors = detectorsFor(candle.symbol, candle.interval)
+
         // RSI rebound buffer (rolling window of RSI for momentum detection)
         if (!state.rsiValue.isNaN()) {
             state.rsiReboundBuffer.add(state.rsiValue)
-            if (state.rsiReboundBuffer.size > appConfig.signal.momentum.reboundLookback) {
+            if (state.rsiReboundBuffer.size > detectors.signalConfig.momentum.reboundLookback) {
                 state.rsiReboundBuffer.removeAt(0)
             }
         }
@@ -105,20 +136,19 @@ class IndicatorProcessor(
             close = candle.close,
             rsi = state.rsiValue
         )
-        pivotDetector.detect(snapshot, state)
+        detectors.pivotDetector.detect(snapshot, state)
 
         // === DIVERGENCE DETECTION ===
-        val divergence = divergenceDetector.detect(state)
+        val divergence = detectors.divergenceDetector.detect(state)
 
-        // === SIGNAL DETECTION ===
-        val signal = signalDetector.detect(
-            state = state,
-            divergence = divergence,
-            open = candle.open,
-            close = candle.close,
-            high = candle.high,
-            low = candle.low
-        )
+        // === SIGNAL DETECTION (pending veto re-check → fresh detection → HTF veto) ===
+        var signal = detectSignal(state, candle, divergence, detectors)
+
+        // === ATTACH STOP-LOSS AND TAKE-PROFIT PARAMETERS ===
+        if (signal.signal != null) {
+            signal = computeStopLoss(signal, candle.close, state.atrValue, detectors.signalConfig)
+            signal = computeTakeProfit(signal, candle.close, state.atrValue, detectors.signalConfig)
+        }
 
         // === UPDATE PREVIOUS CANDLE STATE (for next iteration's confirmation filters) ===
         state.prevPrevRsi = state.prevRsi
@@ -137,11 +167,352 @@ class IndicatorProcessor(
         // Forward downstream
         context.forward(Record(record.key(), enriched, record.timestamp()))
 
-        if (signal.signal != null) {
-            logger.info {
-                "Signal ${signal.signal} (${signal.signalType}) for ${candle.symbol}:${candle.interval} " +
-                        "at bar ${state.barIndex}, close=${candle.close}, RSI=${String.format("%.2f", state.rsiValue)}"
+        logSignal(signal, candle, state)
+    }
+
+    /**
+     * Applies higher-timeframe veto filter. If a signal was detected but the
+     * higher-TF state indicates unfavorable conditions, the signal is suppressed.
+     *
+     * BUY vetoed when higher-TF RSI is outside the neutral zone [min, max].
+     * SELL vetoed when higher-TF stochastic K exceeds threshold OR higher-TF RSI exceeds threshold.
+     * Either SELL condition triggers the veto (OR logic); set threshold to 100 to disable one.
+     *
+     * Gracefully passes through if HTF state is missing or indicators are NaN.
+     */
+    private fun applyHtfVeto(
+        signal: SignalResult,
+        symbol: String,
+        config: SignalConfig
+    ): SignalResult {
+        if (signal.signal == null) return signal
+        val veto = config.htfVeto
+        if (!veto.enabled || veto.higherInterval.isEmpty()) return signal
+
+        val htfKey = "$symbol:${veto.higherInterval}"
+        val htfState = stateStore[htfKey] ?: run {
+            logger.debug { "HTF veto: no state for $htfKey, passing ${signal.signal} through" }
+            return signal
+        }
+
+        val vetoed = when (signal.signal) {
+            "BUY" -> {
+                val htfRsi = htfState.rsiValue
+                !htfRsi.isNaN() && (htfRsi < veto.buyHtfRsiMin || htfRsi > veto.buyHtfRsiMax)
             }
+
+            "SELL" -> {
+                val htfStochK = htfState.stochK
+                val htfRsi = htfState.rsiValue
+                val stochVeto = !htfStochK.isNaN() && htfStochK > veto.sellHtfStochKMax
+                val rsiVeto = !htfRsi.isNaN() && htfRsi > veto.sellHtfRsiMax
+                logger.debug {
+                    "HTF SELL veto check for $symbol: " +
+                            "htf=${veto.higherInterval} stochK=${String.format("%.2f", htfStochK)} " +
+                            "(threshold=${veto.sellHtfStochKMax}, veto=${stochVeto}), " +
+                            "RSI=${String.format("%.2f", htfRsi)} " +
+                            "(threshold=${veto.sellHtfRsiMax}, veto=${rsiVeto}), " +
+                            "result=${stochVeto || rsiVeto}"
+                }
+                stochVeto || rsiVeto
+            }
+
+            else -> false
+        }
+
+        if (vetoed) {
+            logger.info {
+                "HTF veto: ${signal.signal} suppressed for $symbol " +
+                        "(${veto.higherInterval} RSI=${String.format("%.1f", htfState.rsiValue)}, " +
+                        "stochK=${String.format("%.1f", htfState.stochK)})"
+            }
+            return SignalResult()
+        }
+        return signal
+    }
+
+    /**
+     * Checks if a previously vetoed signal can now be emitted.
+     *
+     * When a signal fires but gets vetoed by the HTF filter, the stochastic
+     * crossover condition (a one-time event) has already been consumed. Rather
+     * than losing the signal entirely, we defer it and re-check HTF conditions
+     * on each subsequent bar until either:
+     *   - the HTF veto clears → emit the deferred signal
+     *   - the original setup window expires → discard it
+     *   - a new signal fires from normal detection → replace it
+     */
+    private fun checkPendingVeto(
+        state: IndicatorState,
+        symbol: String,
+        config: SignalConfig
+    ): SignalResult {
+        val pendingSignal = state.pendingVetoSignal ?: return SignalResult()
+
+        // Expire if past the original setup window
+        if (state.pendingVetoExpiry >= 0 && state.barIndex > state.pendingVetoExpiry) {
+            logger.debug { "Pending veto expired for $symbol: $pendingSignal at bar ${state.barIndex}" }
+            clearPendingVeto(state)
+            return SignalResult()
+        }
+
+        // Re-check HTF veto with current higher-TF state
+        val pendingResult = SignalResult(pendingSignal, state.pendingVetoSignalType)
+        val vetoCheck = applyHtfVeto(pendingResult, symbol, config)
+
+        if (vetoCheck.signal != null) {
+            // HTF condition cleared — emit the deferred signal
+            when (vetoCheck.signal) {
+                "BUY" -> state.lastBuyBar = state.barIndex
+                "SELL" -> state.lastSellBar = state.barIndex
+            }
+            state.lastSignalBar = state.barIndex
+            clearPendingVeto(state)
+            logger.debug {
+                "Pending veto cleared: emitting deferred ${vetoCheck.signal} " +
+                        "(${vetoCheck.signalType}) for $symbol at bar ${state.barIndex}"
+            }
+            return vetoCheck
+        }
+
+        return SignalResult()
+    }
+
+    private fun clearPendingVeto(state: IndicatorState) {
+        state.pendingVetoSignal = null
+        state.pendingVetoSignalType = null
+        state.pendingVetoExpiry = -1
+    }
+
+    /**
+     * Detects a signal for the current bar by combining:
+     *  1. Pending veto re-check (deferred signals from previous bars)
+     *  2. Fresh signal detection via divergence + momentum
+     *  3. Higher-timeframe veto filter (may defer the signal for later)
+     */
+    private fun detectSignal(
+        state: IndicatorState,
+        candle: CandleInput,
+        divergence: DivergenceResult,
+        detectors: IntervalDetectors
+    ): SignalResult {
+        // First, check if a previously vetoed signal can now be emitted
+        val pendingSignal = checkPendingVeto(state, candle.symbol, detectors.signalConfig)
+        if (pendingSignal.signal != null) return pendingSignal
+
+        // Save setup window expiry before detection — the detector clears it
+        // when a signal fires, but we need it for the pending veto deadline.
+        val savedSetupBuyExpiry = state.setupBuyExpiry
+        val savedSetupSellExpiry = state.setupSellExpiry
+
+        val rawSignal = detectors.signalDetector.detect(
+            state = state,
+            divergence = divergence,
+            open = candle.open,
+            close = candle.close,
+            high = candle.high,
+            low = candle.low
+        )
+
+        if (rawSignal.signal != null) {
+            logger.debug {
+                "Pre-veto signal: ${rawSignal.signal} (${rawSignal.signalType}) for " +
+                        "${candle.symbol}:${candle.interval} at bar ${state.barIndex}, " +
+                        "htfVeto.enabled=${detectors.signalConfig.htfVeto.enabled}"
+            }
+        }
+
+        val vetoResult = applyHtfVeto(rawSignal, candle.symbol, detectors.signalConfig)
+
+        // Signal was vetoed — defer it for re-checking on subsequent bars
+        if (rawSignal.signal != null && vetoResult.signal == null) {
+            deferVetoedSignal(state, rawSignal, candle, savedSetupBuyExpiry, savedSetupSellExpiry)
+            return SignalResult()
+        }
+
+        // Clear any pending veto if a new signal fired normally
+        if (vetoResult.signal != null) {
+            clearPendingVeto(state)
+        }
+        return vetoResult
+    }
+
+    /**
+     * Defers a vetoed signal for re-checking on subsequent bars.
+     * The detector already consumed the setup window and set cooldown;
+     * we keep those changes and rely on the pending mechanism to emit later
+     * when HTF conditions improve.
+     */
+    private fun deferVetoedSignal(
+        state: IndicatorState,
+        rawSignal: SignalResult,
+        candle: CandleInput,
+        savedSetupBuyExpiry: Long,
+        savedSetupSellExpiry: Long
+    ) {
+        state.pendingVetoSignal = rawSignal.signal
+        state.pendingVetoSignalType = rawSignal.signalType
+        state.pendingVetoExpiry = when (rawSignal.signal) {
+            "BUY" -> savedSetupBuyExpiry
+            "SELL" -> savedSetupSellExpiry
+            else -> -1
+        }
+        logger.debug {
+            "HTF veto deferred: ${rawSignal.signal} (${rawSignal.signalType}) for " +
+                    "${candle.symbol}:${candle.interval}, pending until bar ${state.pendingVetoExpiry}"
+        }
+    }
+
+    /** Logs a signal with SL/TP details when present. */
+    private fun logSignal(signal: SignalResult, candle: CandleInput, state: IndicatorState) {
+        if (signal.signal == null) return
+        logger.info {
+            buildString {
+                append(
+                    "Signal ${signal.signal} (${signal.signalType}) for ${candle.symbol}:${candle.interval} " +
+                            "at bar ${state.barIndex}, close=${candle.close}, RSI=${String.format("%.2f", state.rsiValue)}"
+                )
+                if (signal.slStrategy != null && signal.slStrategy != "NONE") {
+                    append(
+                        ", SL=${signal.slStrategy} ${String.format("%.2f", signal.slPct)}% @ ${
+                            String.format("%.2f", signal.slPrice)
+                        }"
+                    )
+                }
+                if (signal.tp1Price != null) {
+                    append(
+                        ", TP1=${String.format("%.2f", signal.tp1Price)} " +
+                                "TP2=${String.format("%.2f", signal.tp2Price)} " +
+                                "TP3=${String.format("%.2f", signal.tp3Price)}"
+                    )
+                }
+            }
+        }
+    }
+
+    /**
+     * Computes stop-loss parameters for a confirmed signal based on direction-specific config.
+     *
+     * Returns a new SignalResult with slStrategy, slPct, and slPrice populated.
+     * For ATR-based strategies, if ATR is not yet available (warmup), falls back to NONE.
+     */
+    private fun computeStopLoss(
+        signal: SignalResult,
+        entryPrice: Double,
+        atr: Double,
+        config: SignalConfig
+    ): SignalResult {
+        val slConfig: DirectionalStopLossConfig = when (signal.signal) {
+            "BUY" -> config.stopLoss.buy
+            "SELL" -> config.stopLoss.sell
+            else -> return signal
+        }
+
+        if (slConfig.strategy == "NONE") {
+            return signal.copy(slStrategy = "NONE")
+        }
+
+        // For ATR-based strategies, check that ATR is available
+        val needsAtr = slConfig.strategy in listOf("ATR", "TIME_DECAY")
+        if (needsAtr && atr.isNaN()) {
+            logger.debug { "ATR not available for SL computation, falling back to NONE" }
+            return signal.copy(slStrategy = "NONE")
+        }
+
+        val slDistance: Double = when (slConfig.strategy) {
+            "FIXED_PCT" -> entryPrice * slConfig.param / 100.0
+            "ATR" -> slConfig.param * atr
+            "TIME_DECAY" -> slConfig.param * atr  // initial (widest) SL at start multiplier
+            else -> {
+                logger.warn { "Unknown SL strategy: ${slConfig.strategy}, falling back to NONE" }
+                return signal.copy(slStrategy = "NONE")
+            }
+        }
+
+        val slPrice = when (signal.signal) {
+            "BUY" -> entryPrice - slDistance
+            "SELL" -> entryPrice + slDistance
+            else -> return signal
+        }
+
+        val slPct = slDistance / entryPrice * 100.0
+
+        return signal.copy(
+            slStrategy = slConfig.strategy,
+            slPct = slPct,
+            slPrice = slPrice
+        )
+    }
+
+    /**
+     * Computes 3 take-profit target levels for a confirmed signal.
+     *
+     * Must be called AFTER computeStopLoss() because RR_RATIO strategy
+     * uses the SL distance as its base. When SL is NONE, RR_RATIO falls
+     * back to 1×ATR as the risk unit.
+     */
+    private fun computeTakeProfit(
+        signal: SignalResult,
+        entryPrice: Double,
+        atr: Double,
+        config: SignalConfig
+    ): SignalResult {
+        if (signal.signal == null) return signal
+
+        val tpConfig = config.takeProfit
+        val direction = signal.signal
+
+        val tp1 = computeTpLevel(direction, entryPrice, atr, signal.slPrice, tpConfig.tp1)
+        val tp2 = computeTpLevel(direction, entryPrice, atr, signal.slPrice, tpConfig.tp2)
+        val tp3 = computeTpLevel(direction, entryPrice, atr, signal.slPrice, tpConfig.tp3)
+
+        return signal.copy(tp1Price = tp1, tp2Price = tp2, tp3Price = tp3)
+    }
+
+    /**
+     * Computes a single take-profit price level.
+     *
+     * For RR_RATIO: distance = SL_distance × param. Falls back to ATR × param if SL is NONE.
+     * For ATR: distance = ATR × param.
+     * For FIXED_PCT: distance = entryPrice × param / 100.
+     * Direction: BUY targets are above entry, SELL targets are below.
+     */
+    private fun computeTpLevel(
+        direction: String,
+        entryPrice: Double,
+        atr: Double,
+        slPrice: Double?,
+        levelConfig: TpLevelConfig
+    ): Double? {
+        val distance = when (levelConfig.strategy) {
+            "NONE" -> return null
+            "RR_RATIO" -> {
+                val slDistance = if (slPrice != null) {
+                    abs(entryPrice - slPrice)
+                } else if (!atr.isNaN()) {
+                    atr  // fallback: use 1× ATR as the risk unit when SL is NONE
+                } else {
+                    return null
+                }
+                slDistance * levelConfig.param
+            }
+
+            "ATR" -> {
+                if (atr.isNaN()) return null
+                atr * levelConfig.param
+            }
+
+            "FIXED_PCT" -> entryPrice * levelConfig.param / 100.0
+            else -> {
+                logger.warn { "Unknown TP strategy: ${levelConfig.strategy}" }
+                return null
+            }
+        }
+
+        return when (direction) {
+            "BUY" -> entryPrice + distance
+            "SELL" -> entryPrice - distance
+            else -> null
         }
     }
 }

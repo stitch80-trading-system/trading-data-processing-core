@@ -14,7 +14,13 @@ import com.stitch80.processing.state.IndicatorState
  */
 data class SignalResult(
     val signal: String? = null,      // "BUY", "SELL", or null
-    val signalType: String? = null   // "DIVERGENCE", "MOMENTUM", "HIDDEN_DIVERGENCE"
+    val signalType: String? = null,  // "DIVERGENCE", "MOMENTUM", "HIDDEN_DIVERGENCE"
+    val slStrategy: String? = null,  // "NONE", "FIXED_PCT", "ATR", "TIME_DECAY", or null (no signal)
+    val slPct: Double? = null,       // Stop-loss distance as percentage
+    val slPrice: Double? = null,     // Initial stop-loss price level
+    val tp1Price: Double? = null,    // Take-profit level 1 (conservative)
+    val tp2Price: Double? = null,    // Take-profit level 2 (standard)
+    val tp3Price: Double? = null     // Take-profit level 3 (extended)
 )
 
 class SignalDetector(private val config: SignalConfig) {
@@ -44,7 +50,7 @@ class SignalDetector(private val config: SignalConfig) {
         updateSetupWindows(state, triggers)
         expireSetupWindows(state)
 
-        return evaluateSignals(state, indicators, divergence, triggers, price)
+        return evaluateSignals(state, indicators, triggers, price)
     }
 
     // === EXTRACTED DATA HOLDERS ===
@@ -93,7 +99,9 @@ class SignalDetector(private val config: SignalConfig) {
         val buyMomentum: Boolean,
         val sellMomentum: Boolean,
         val buySetup: Boolean,
-        val sellSetup: Boolean
+        val sellSetup: Boolean,
+        val buyTriggerType: String,   // "DIVERGENCE", "HIDDEN_DIVERGENCE", "MOMENTUM", or ""
+        val sellTriggerType: String
     )
 
     // === PHASE 1: TREND DETECTION ===
@@ -125,8 +133,18 @@ class SignalDetector(private val config: SignalConfig) {
             buyMomentum = buyMom,
             sellMomentum = sellMom,
             buySetup = isSetupTriggered(buyDiv, buyMom),
-            sellSetup = isSetupTriggered(sellDiv, sellMom)
+            sellSetup = isSetupTriggered(sellDiv, sellMom),
+            buyTriggerType = classifyTriggerType(divergence.bullishDivergence, divergence.hiddenBullishDivergence, buyMom),
+            sellTriggerType = classifyTriggerType(divergence.bearishDivergence, divergence.hiddenBearishDivergence, sellMom)
         )
+    }
+
+    /** Classify which trigger type opened this setup (priority: regular div > hidden div > momentum). */
+    private fun classifyTriggerType(regularDiv: Boolean, hiddenDiv: Boolean, momentum: Boolean): String = when {
+        regularDiv -> "DIVERGENCE"
+        hiddenDiv -> "HIDDEN_DIVERGENCE"
+        momentum -> "MOMENTUM"
+        else -> ""
     }
 
     private fun isDivergenceBuyTrigger(divergence: DivergenceResult, trend: Trend): Boolean =
@@ -163,24 +181,22 @@ class SignalDetector(private val config: SignalConfig) {
             state.setupBuyStart = state.barIndex
             state.setupBuyExpiry = state.barIndex + config.divergence.validWindowBars
             state.aoSeenBuy = false
+            state.setupBuyTrigger = triggers.buyTriggerType
         }
         if (triggers.sellSetup) {
             state.setupSellStart = state.barIndex
             state.setupSellExpiry = state.barIndex + config.divergence.validWindowBars
             state.aoSeenSell = false
+            state.setupSellTrigger = triggers.sellTriggerType
         }
     }
 
     private fun expireSetupWindows(state: IndicatorState) {
         if (state.setupBuyExpiry >= 0 && state.barIndex > state.setupBuyExpiry) {
-            state.setupBuyStart = -1
-            state.setupBuyExpiry = -1
-            state.aoSeenBuy = false
+            resetBuySetup(state)
         }
         if (state.setupSellExpiry >= 0 && state.barIndex > state.setupSellExpiry) {
-            state.setupSellStart = -1
-            state.setupSellExpiry = -1
-            state.aoSeenSell = false
+            resetSellSetup(state)
         }
     }
 
@@ -189,7 +205,6 @@ class SignalDetector(private val config: SignalConfig) {
     private fun evaluateSignals(
         state: IndicatorState,
         ind: Indicators,
-        divergence: DivergenceResult,
         triggers: Triggers,
         price: PriceBar
     ): SignalResult {
@@ -197,8 +212,8 @@ class SignalDetector(private val config: SignalConfig) {
 
         updateAoZeroCrossFlags(state, ind)
 
-        return checkBuySignal(state, ind, divergence, triggers, price)
-            ?: checkSellSignal(state, ind, divergence, triggers, price)
+        return checkBuySignal(state, ind, triggers, price)
+            ?: checkSellSignal(state, ind, triggers, price)
             ?: SignalResult()
     }
 
@@ -222,40 +237,61 @@ class SignalDetector(private val config: SignalConfig) {
     private fun checkBuySignal(
         state: IndicatorState,
         ind: Indicators,
-        divergence: DivergenceResult,
         triggers: Triggers,
         price: PriceBar
     ): SignalResult? {
         if (state.setupBuyStart < 0) return null
+        if (!isEmaGapAcceptable(ind, isBuy = true)) return null
         if (!isAoConfirmed(ind.ao, ind.prevAo, isBuy = true, aoSeen = state.aoSeenBuy)) return null
         if (!isStochBuyTriggered(ind)) return null
         if (!isCooldownExpired(state.lastBuyBar, ind.barIndex)) return null
+        if (!isGlobalCooldownExpired(state.lastSignalBar, ind.barIndex)) return null
         if (!isReversalConfirmedBuy(state, ind.rsi, triggers.buyDiv, triggers.buyMomentum, price)) return null
 
+        val triggerType = state.setupBuyTrigger
         state.lastBuyBar = ind.barIndex
+        state.lastSignalBar = ind.barIndex
         resetBuySetup(state)
-        return SignalResult(signal = "BUY", signalType = classifyBuySignalType(divergence))
+        return SignalResult(signal = "BUY", signalType = triggerType)
     }
 
     private fun checkSellSignal(
         state: IndicatorState,
         ind: Indicators,
-        divergence: DivergenceResult,
         triggers: Triggers,
         price: PriceBar
     ): SignalResult? {
         if (state.setupSellStart < 0) return null
+        if (!isEmaGapAcceptable(ind, isBuy = false)) return null
         if (!isAoConfirmed(ind.ao, ind.prevAo, isBuy = false, aoSeen = state.aoSeenSell)) return null
         if (!isStochSellTriggered(ind)) return null
         if (!isCooldownExpired(state.lastSellBar, ind.barIndex)) return null
+        if (!isGlobalCooldownExpired(state.lastSignalBar, ind.barIndex)) return null
         if (!isReversalConfirmedSell(state, ind.rsi, triggers.sellDiv, triggers.sellMomentum, price)) return null
 
+        val triggerType = state.setupSellTrigger
         state.lastSellBar = ind.barIndex
+        state.lastSignalBar = ind.barIndex
         resetSellSetup(state)
-        return SignalResult(signal = "SELL", signalType = classifySellSignalType(divergence))
+        return SignalResult(signal = "SELL", signalType = triggerType)
     }
 
     // === INDIVIDUAL CHECKS ===
+
+    /**
+     * EMA gap filter: blocks signals in extreme counter-trend conditions.
+     * Gap = (ema20 - ema50) / ema50 * 100.
+     * BUY blocked when gap < -maxEmaGapPct (strong bearish trend).
+     * SELL blocked when gap > +maxEmaGapPct (strong bullish trend).
+     * maxEmaGapPct = 0 disables the filter.
+     */
+    private fun isEmaGapAcceptable(ind: Indicators, isBuy: Boolean): Boolean {
+        val maxGap = config.maxEmaGapPct
+        if (maxGap <= 0.0) return true
+        if (ind.ema20.isNaN() || ind.ema50.isNaN() || ind.ema50 == 0.0) return true
+        val gapPct = (ind.ema20 - ind.ema50) / ind.ema50 * 100.0
+        return if (isBuy) gapPct >= -maxGap else gapPct <= maxGap
+    }
 
     private fun isAoConfirmed(ao: Double, prevAo: Double, isBuy: Boolean, aoSeen: Boolean): Boolean {
         if (!config.aoConfirmation.enabled) return true
@@ -276,6 +312,10 @@ class SignalDetector(private val config: SignalConfig) {
 
     private fun isCooldownExpired(lastSignalBar: Long, barIndex: Long): Boolean =
         lastSignalBar < 0 || (barIndex - lastSignalBar >= config.stochTrigger.cooldownBars)
+
+    /** Cross-direction cooldown: minimum bars between ANY two signals regardless of direction. */
+    private fun isGlobalCooldownExpired(lastSignalBar: Long, barIndex: Long): Boolean =
+        lastSignalBar < 0 || (barIndex - lastSignalBar >= config.stochTrigger.globalCooldownBars)
 
     private fun isReversalConfirmedBuy(
         state: IndicatorState, rsi: Double,
@@ -311,23 +351,13 @@ class SignalDetector(private val config: SignalConfig) {
         state.setupBuyStart = -1
         state.setupBuyExpiry = -1
         state.aoSeenBuy = false
+        state.setupBuyTrigger = ""
     }
 
     private fun resetSellSetup(state: IndicatorState) {
         state.setupSellStart = -1
         state.setupSellExpiry = -1
         state.aoSeenSell = false
-    }
-
-    private fun classifyBuySignalType(divergence: DivergenceResult): String = when {
-        divergence.bullishDivergence -> "DIVERGENCE"
-        divergence.hiddenBullishDivergence -> "HIDDEN_DIVERGENCE"
-        else -> "MOMENTUM"
-    }
-
-    private fun classifySellSignalType(divergence: DivergenceResult): String = when {
-        divergence.bearishDivergence -> "DIVERGENCE"
-        divergence.hiddenBearishDivergence -> "HIDDEN_DIVERGENCE"
-        else -> "MOMENTUM"
+        state.setupSellTrigger = ""
     }
 }
