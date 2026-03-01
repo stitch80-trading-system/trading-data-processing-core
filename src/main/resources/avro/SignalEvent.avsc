@@ -1,0 +1,79 @@
+{
+  "namespace": "com.stitch80.processing.avro",
+  "type": "record",
+  "name": "SignalEvent",
+  "doc": "Trading signal event emitted when a BUY or SELL signal is detected",
+  "fields": [
+    {
+      "name": "eventId",
+      "type": "string",
+      "doc": "Unique event identifier (UUID) for idempotent processing"
+    },
+    {
+      "name": "timestamp",
+      "type": "long",
+      "doc": "Candle close time when signal was detected (ms since epoch)"
+    },
+    {
+      "name": "symbol",
+      "type": "string",
+      "doc": "Trading pair, e.g. BTCUSDT"
+    },
+    {
+      "name": "interval",
+      "type": "string",
+      "doc": "Kline interval, e.g. 1h, 4h"
+    },
+    {
+      "name": "signal",
+      "type": "string",
+      "doc": "Signal direction: BUY or SELL"
+    },
+    {
+      "name": "signalType",
+      "type": "string",
+      "doc": "Signal origin: DIVERGENCE, HIDDEN_DIVERGENCE, or MOMENTUM"
+    },
+    {
+      "name": "closePrice",
+      "type": "double",
+      "doc": "Close price at signal detection"
+    },
+    {
+      "name": "slStrategy",
+      "type": ["null", "string"],
+      "default": null,
+      "doc": "Stop-loss strategy: NONE, FIXED_PCT, ATR, TIME_DECAY"
+    },
+    {
+      "name": "slPrice",
+      "type": ["null", "double"],
+      "default": null,
+      "doc": "Initial stop-loss price level"
+    },
+    {
+      "name": "slPct",
+      "type": ["null", "double"],
+      "default": null,
+      "doc": "Stop-loss distance as percentage from entry price"
+    },
+    {
+      "name": "tp1Price",
+      "type": ["null", "double"],
+      "default": null,
+      "doc": "Take-profit level 1 price"
+    },
+    {
+      "name": "tp2Price",
+      "type": ["null", "double"],
+      "default": null,
+      "doc": "Take-profit level 2 price"
+    },
+    {
+      "name": "tp3Price",
+      "type": ["null", "double"],
+      "default": null,
+      "doc": "Take-profit level 3 price"
+    }
+  ]
+}

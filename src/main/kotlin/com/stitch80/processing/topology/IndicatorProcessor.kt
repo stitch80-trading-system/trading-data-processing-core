@@ -73,6 +73,8 @@ class IndicatorProcessor(
 
     companion object {
         const val STATE_STORE_NAME = "indicator-state"
+        const val ENRICHED_SINK_NAME = "enriched-sink"
+        const val SIGNALS_SINK_NAME = "signals-sink"
     }
 
     override fun init(context: ProcessorContext<String, GenericRecord>) {
@@ -164,8 +166,14 @@ class IndicatorProcessor(
         // === BUILD ENRICHED OUTPUT ===
         val enriched = EnrichedRecordBuilder.build(candle, state, divergence, signal)
 
-        // Forward downstream
-        context.forward(Record(record.key(), enriched, record.timestamp()))
+        // Forward enriched record to enriched-sink (all candles)
+        context.forward(Record(record.key(), enriched, record.timestamp()), ENRICHED_SINK_NAME)
+
+        // Forward signal to signals-sink (only when BUY/SELL detected)
+        if (signal.signal != null) {
+            val signalRecord = SignalRecordBuilder.build(candle, signal)
+            context.forward(Record(record.key(), signalRecord, record.timestamp()), SIGNALS_SINK_NAME)
+        }
 
         logSignal(signal, candle, state)
     }

@@ -4,6 +4,7 @@ import com.stitch80.processing.config.AppConfig
 import com.stitch80.processing.config.HtfVetoConfig
 import com.stitch80.processing.config.SignalConfig
 import com.stitch80.processing.health.HealthServer
+import com.stitch80.processing.kafka.TopicManager
 import com.stitch80.processing.metrics.MetricsServer
 import com.stitch80.processing.serialization.CandleTimestampExtractor
 import com.stitch80.processing.state.IndicatorStateSerde
@@ -28,6 +29,22 @@ fun main() {
     val config = AppConfig.load()
     logger.info { "Configuration loaded. Default signal mode: ${config.signal.mode}" }
     logConfigOverrides(config)
+
+    // Ensure output topics exist before starting Streams
+    TopicManager.ensureTopicsExist(
+        bootstrapServers = config.kafka.bootstrapServers,
+        requiredTopics = listOf(config.kafka.outputTopic),
+        partitions = config.kafka.outputTopicPartitions,
+        replicationFactor = config.kafka.outputTopicReplicationFactor,
+        retentionMs = config.kafka.outputTopicRetentionMs
+    )
+    TopicManager.ensureTopicsExist(
+        bootstrapServers = config.kafka.bootstrapServers,
+        requiredTopics = listOf(config.kafka.signalsTopic),
+        partitions = config.kafka.outputTopicPartitions,
+        replicationFactor = config.kafka.outputTopicReplicationFactor,
+        retentionMs = config.kafka.signalsTopicRetentionMs
+    )
 
     // Build topology using the Processor API
     val topology = buildTopology(config)
@@ -113,7 +130,8 @@ private const val INDICATOR_PROCESSOR_NAME = "indicator-processor"
 /**
  * Build the Kafka Streams topology using the low-level Processor API.
  *
- * Source → IndicatorProcessor (with state store) → Sink
+ * Source → IndicatorProcessor (with state store) → enriched-sink (enriched.klines)
+ *                                                → signals-sink  (signals, conditional)
  *
  * Uses regex pattern subscription to consume from multiple input topics
  * matching "raw.binance.klines.*" and "hist.binance.klines.*".
@@ -165,10 +183,17 @@ private fun buildTopology(config: AppConfig): Topology {
         IndicatorProcessor.STATE_STORE_NAME
     )
 
-    // Sink
+    // Sink: enriched klines (all candles)
     topology.addSink(
-        "enriched-sink",
+        IndicatorProcessor.ENRICHED_SINK_NAME,
         config.kafka.outputTopic,
+        INDICATOR_PROCESSOR_NAME
+    )
+
+    // Sink: signals only (BUY/SELL events, forwarded conditionally by the processor)
+    topology.addSink(
+        IndicatorProcessor.SIGNALS_SINK_NAME,
+        config.kafka.signalsTopic,
         INDICATOR_PROCESSOR_NAME
     )
 
