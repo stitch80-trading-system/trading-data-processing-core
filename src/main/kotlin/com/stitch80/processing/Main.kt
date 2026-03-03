@@ -33,7 +33,7 @@ fun main() {
     // Ensure output topics exist before starting Streams
     TopicManager.ensureTopicsExist(
         bootstrapServers = config.kafka.bootstrapServers,
-        requiredTopics = listOf(config.kafka.outputTopic),
+        requiredTopics = listOf(config.kafka.outputTopic, config.kafka.backtestOutputTopic),
         partitions = config.kafka.outputTopicPartitions,
         replicationFactor = config.kafka.outputTopicReplicationFactor,
         retentionMs = config.kafka.outputTopicRetentionMs
@@ -125,76 +125,139 @@ private fun formatHtfVetoExtra(veto: HtfVetoConfig): String {
             "SELL:${sellParts.joinToString("/")}]"
 }
 
-private const val INDICATOR_PROCESSOR_NAME = "indicator-processor"
+private const val REALTIME_PROCESSOR_NAME = "realtime-processor"
+private const val BACKTEST_PROCESSOR_NAME = "backtest-processor"
 
 /**
  * Build the Kafka Streams topology using the low-level Processor API.
  *
- * Source → IndicatorProcessor (with state store) → enriched-sink (enriched.klines)
- *                                                → signals-sink  (signals, conditional)
+ * Two parallel branches with isolated state stores:
  *
- * Uses regex pattern subscription to consume from multiple input topics
- * matching "raw.binance.klines.*" and "hist.binance.klines.*".
+ * REAL-TIME BRANCH (raw.binance.klines.*):
+ *   realtime-source → realtime-processor (indicator-state)
+ *     → enriched-sink (enriched.klines)
+ *     → signals-sink  (signals, with age guard)
+ *
+ * BACKTEST BRANCH (hist.binance.klines.*):
+ *   backtest-source → backtest-processor (indicator-state-backtest)
+ *     → enriched-backtest-sink (enriched.klines.backtest)
+ *     [no signals — backtest data never generates live trading signals]
  */
 private fun buildTopology(config: AppConfig): Topology {
     val topology = Topology()
 
-    // State store for indicator state (per symbol:interval key)
-    val stateStoreBuilder = Stores.keyValueStoreBuilder(
+    val timestampExtractor = CandleTimestampExtractor()
+
+    // Changelog config shared by both state stores:
+    // Use broker append-time for changelog records. With CandleTimestampExtractor,
+    // record timestamps are historical candle close times (potentially years in the past).
+    // Kafka 4.0 rejects CreateTime records outside the configured tolerance window.
+    // The changelog doesn't need event-time semantics — LogAppendTime avoids validation
+    // issues while preserving correct compaction behavior.
+    val changelogConfig = mapOf("message.timestamp.type" to "LogAppendTime")
+
+    // ══════════════════════════════════════════════
+    // REAL-TIME BRANCH
+    // ══════════════════════════════════════════════
+
+    val realtimeStore = Stores.keyValueStoreBuilder(
         Stores.persistentKeyValueStore(IndicatorProcessor.STATE_STORE_NAME),
         Serdes.String(),
         IndicatorStateSerde()
-    ).withLoggingEnabled(mapOf(
-        // Use broker append-time for changelog records. With CandleTimestampExtractor,
-        // record timestamps are historical candle close times (potentially years in the past).
-        // Kafka 4.0 rejects CreateTime records outside the configured tolerance window.
-        // The changelog doesn't need event-time semantics — LogAppendTime avoids validation
-        // issues while preserving correct compaction behavior.
-        "message.timestamp.type" to "LogAppendTime"
-    ))
+    ).withLoggingEnabled(changelogConfig)
 
-    topology.addStateStore(stateStoreBuilder)
+    topology.addStateStore(realtimeStore)
 
-    // Source: subscribe to topics matching the input patterns via regex
-    // Combine patterns: "raw\.binance\.klines\..*|hist\.binance\.klines\..*"
-    val regexPattern = config.kafka.inputTopicPatterns
-        .joinToString("|") { pattern ->
-            pattern.replace(".", "\\.").replace("*", ".*")
-        }
+    val realtimePattern = config.kafka.realtimeTopicPatterns
+        .joinToString("|") { it.replace(".", "\\.").replace("*", ".*") }
 
-    // Use candle closeTime as record timestamp so records are processed in
-    // chronological order across intervals — critical for HTF veto state lookups.
     topology.addSource(
         Topology.AutoOffsetReset.EARLIEST,
-        CandleTimestampExtractor(),
-        "kline-source",
-        Pattern.compile(regexPattern)
+        timestampExtractor,
+        "realtime-source",
+        Pattern.compile(realtimePattern)
     )
 
-    // Processor
     topology.addProcessor(
-        INDICATOR_PROCESSOR_NAME,
-        ProcessorSupplier { IndicatorProcessor(config) },
-        "kline-source"
+        REALTIME_PROCESSOR_NAME,
+        ProcessorSupplier {
+            IndicatorProcessor(
+                appConfig = config,
+                stateStoreName = IndicatorProcessor.STATE_STORE_NAME,
+                enrichedSinkName = IndicatorProcessor.ENRICHED_SINK_NAME,
+                signalsSinkName = IndicatorProcessor.SIGNALS_SINK_NAME,
+                maxSignalAgeMs = config.kafka.maxSignalAgeMs
+            )
+        },
+        "realtime-source"
     )
 
     topology.connectProcessorAndStateStores(
-        INDICATOR_PROCESSOR_NAME,
+        REALTIME_PROCESSOR_NAME,
         IndicatorProcessor.STATE_STORE_NAME
     )
 
-    // Sink: enriched klines (all candles)
+    // Sink: enriched klines from real-time flow (all candles)
     topology.addSink(
         IndicatorProcessor.ENRICHED_SINK_NAME,
         config.kafka.outputTopic,
-        INDICATOR_PROCESSOR_NAME
+        REALTIME_PROCESSOR_NAME
     )
 
-    // Sink: signals only (BUY/SELL events, forwarded conditionally by the processor)
+    // Sink: signals from real-time flow only (BUY/SELL events, with age guard)
     topology.addSink(
         IndicatorProcessor.SIGNALS_SINK_NAME,
         config.kafka.signalsTopic,
-        INDICATOR_PROCESSOR_NAME
+        REALTIME_PROCESSOR_NAME
+    )
+
+    // ══════════════════════════════════════════════
+    // BACKTEST BRANCH
+    // ══════════════════════════════════════════════
+
+    val backtestStore = Stores.keyValueStoreBuilder(
+        Stores.persistentKeyValueStore(IndicatorProcessor.BACKTEST_STATE_STORE_NAME),
+        Serdes.String(),
+        IndicatorStateSerde()
+    ).withLoggingEnabled(changelogConfig)
+
+    topology.addStateStore(backtestStore)
+
+    val backtestPattern = config.kafka.backtestTopicPatterns
+        .joinToString("|") { it.replace(".", "\\.").replace("*", ".*") }
+
+    topology.addSource(
+        Topology.AutoOffsetReset.EARLIEST,
+        timestampExtractor,
+        "backtest-source",
+        Pattern.compile(backtestPattern)
+    )
+
+    topology.addProcessor(
+        BACKTEST_PROCESSOR_NAME,
+        ProcessorSupplier {
+            IndicatorProcessor(
+                appConfig = config,
+                stateStoreName = IndicatorProcessor.BACKTEST_STATE_STORE_NAME,
+                enrichedSinkName = IndicatorProcessor.ENRICHED_BACKTEST_SINK_NAME,
+                signalsSinkName = null,  // no signals from backtest
+                maxSignalAgeMs = Long.MAX_VALUE,
+                resetOnWarmup = true     // backtest: reset state on warmup replay for idempotent rebuilds
+            )
+        },
+        "backtest-source"
+    )
+
+    topology.connectProcessorAndStateStores(
+        BACKTEST_PROCESSOR_NAME,
+        IndicatorProcessor.BACKTEST_STATE_STORE_NAME
+    )
+
+    // Sink: enriched klines from backtest flow (no signals sink connected)
+    topology.addSink(
+        IndicatorProcessor.ENRICHED_BACKTEST_SINK_NAME,
+        config.kafka.backtestOutputTopic,
+        BACKTEST_PROCESSOR_NAME
     )
 
     return topology

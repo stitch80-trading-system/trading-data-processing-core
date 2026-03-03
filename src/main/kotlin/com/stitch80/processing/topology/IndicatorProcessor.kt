@@ -34,7 +34,12 @@ private val logger = KotlinLogging.logger {}
  * 6. Forwards enriched records downstream
  */
 class IndicatorProcessor(
-    private val appConfig: AppConfig
+    private val appConfig: AppConfig,
+    private val stateStoreName: String = STATE_STORE_NAME,
+    private val enrichedSinkName: String = ENRICHED_SINK_NAME,
+    private val signalsSinkName: String? = SIGNALS_SINK_NAME,
+    private val maxSignalAgeMs: Long = Long.MAX_VALUE,
+    private val resetOnWarmup: Boolean = false
 ) : Processor<String, GenericRecord, String, GenericRecord> {
 
     private lateinit var context: ProcessorContext<String, GenericRecord>
@@ -60,6 +65,14 @@ class IndicatorProcessor(
 
     private val detectorsByKey = mutableMapOf<String, IntervalDetectors>()
 
+    /**
+     * Tracks keys where warmup candles should be skipped (real-time mode only).
+     * When warmup runs but the state store already has state for a key,
+     * subsequent warmup candles for that key are skipped to preserve
+     * the long-accumulated indicator state.
+     */
+    private val warmupSkipKeys = mutableSetOf<String>()
+
     private fun detectorsFor(symbol: String, interval: String): IntervalDetectors =
         detectorsByKey.computeIfAbsent("$symbol:$interval") {
             val cfg = appConfig.signalConfigFor(symbol, interval)
@@ -75,12 +88,65 @@ class IndicatorProcessor(
         const val STATE_STORE_NAME = "indicator-state"
         const val ENRICHED_SINK_NAME = "enriched-sink"
         const val SIGNALS_SINK_NAME = "signals-sink"
+        const val ENRICHED_BACKTEST_SINK_NAME = "enriched-backtest-sink"
+        const val BACKTEST_STATE_STORE_NAME = "indicator-state-backtest"
+
+        /** Kafka header present on ALL warmup candles — lets the processor identify warmup data. */
+        const val WARMUP_HEADER = "X-Warmup"
+
+        /** Kafka header on the FIRST warmup candle per (symbol, interval) — triggers state reset. */
+        const val RESET_STATE_HEADER = "X-Warmup-Reset"
     }
 
     override fun init(context: ProcessorContext<String, GenericRecord>) {
         this.context = context
-        this.stateStore = context.getStateStore(STATE_STORE_NAME)
-        logger.info { "IndicatorProcessor initialized" }
+        this.stateStore = context.getStateStore(stateStoreName)
+        logger.info { "IndicatorProcessor initialized (store=$stateStoreName, signals=${signalsSinkName != null}, resetOnWarmup=$resetOnWarmup)" }
+    }
+
+    /**
+     * Determines whether a warmup candle should be skipped.
+     *
+     * Warmup candles carry X-Warmup header; the first candle per key also has X-Warmup-Reset.
+     * Behavior depends on resetOnWarmup flag:
+     *   resetOnWarmup=true  (backtest): clear state on X-Warmup-Reset, process all warmup candles
+     *   resetOnWarmup=false (realtime): skip warmup candles if state already exists (preserve accumulated state)
+     *
+     * @return true if the candle should be skipped (not processed)
+     */
+    private fun shouldSkipForWarmup(record: Record<String, GenericRecord>, stateKey: String): Boolean {
+        val isWarmup = record.headers().lastHeader(WARMUP_HEADER) != null
+        val isWarmupReset = record.headers().lastHeader(RESET_STATE_HEADER) != null
+
+        if (!isWarmup) {
+            warmupSkipKeys.remove(stateKey)
+            return false
+        }
+
+        if (resetOnWarmup) {
+            // Backtest mode: reset state on first warmup candle, process all
+            if (isWarmupReset) {
+                stateStore.delete(stateKey)
+                detectorsByKey.remove(stateKey)
+                logger.info { "Warmup reset: clearing state for $stateKey" }
+            }
+            return false
+        }
+
+        // Real-time mode: skip warmup if state already exists
+        if (isWarmupReset) {
+            if (stateStore[stateKey] != null) {
+                warmupSkipKeys.add(stateKey)
+                logger.info { "Warmup skip: state already seeded for $stateKey, skipping warmup candles" }
+                return true
+            }
+            warmupSkipKeys.remove(stateKey)
+            logger.info { "Warmup seed: no existing state for $stateKey, processing warmup candles" }
+            return false
+        }
+
+        // Skip non-first warmup candles for already-seeded keys
+        return stateKey in warmupSkipKeys
     }
 
     override fun process(record: Record<String, GenericRecord>) {
@@ -97,6 +163,9 @@ class IndicatorProcessor(
 
         // State key: "BTCUSDT:1h"
         val stateKey = "${candle.symbol}:${candle.interval}"
+
+        // === WARMUP HANDLING ===
+        if (shouldSkipForWarmup(record, stateKey)) return
 
         // Load or create state
         val state = stateStore[stateKey] ?: IndicatorState()
@@ -166,14 +235,11 @@ class IndicatorProcessor(
         // === BUILD ENRICHED OUTPUT ===
         val enriched = EnrichedRecordBuilder.build(candle, state, divergence, signal)
 
-        // Forward enriched record to enriched-sink (all candles)
-        context.forward(Record(record.key(), enriched, record.timestamp()), ENRICHED_SINK_NAME)
+        // Forward enriched record to the configured enriched sink (all candles)
+        context.forward(Record(record.key(), enriched, record.timestamp()), enrichedSinkName)
 
-        // Forward signal to signals-sink (only when BUY/SELL detected)
-        if (signal.signal != null) {
-            val signalRecord = SignalRecordBuilder.build(candle, signal)
-            context.forward(Record(record.key(), signalRecord, record.timestamp()), SIGNALS_SINK_NAME)
-        }
+        // Forward signal to signals-sink (only when BUY/SELL detected, sink configured, and candle is recent)
+        forwardSignal(signal, candle, record)
 
         logSignal(signal, candle, state)
     }
@@ -369,6 +435,23 @@ class IndicatorProcessor(
             "HTF veto deferred: ${rawSignal.signal} (${rawSignal.signalType}) for " +
                     "${candle.symbol}:${candle.interval}, pending until bar ${state.pendingVetoExpiry}"
         }
+    }
+
+    /** Forwards signal to signals-sink when BUY/SELL detected, sink configured, and candle is recent. */
+    private fun forwardSignal(signal: SignalResult, candle: CandleInput, record: Record<String, GenericRecord>) {
+        if (signal.signal == null || signalsSinkName == null) return
+
+        val signalAge = System.currentTimeMillis() - candle.closeTime
+        if (signalAge > maxSignalAgeMs) {
+            logger.debug {
+                "Signal suppressed (age ${signalAge}ms > max ${maxSignalAgeMs}ms): " +
+                        "${signal.signal} for ${candle.symbol}:${candle.interval}"
+            }
+            return
+        }
+
+        val signalRecord = SignalRecordBuilder.build(candle, signal)
+        context.forward(Record(record.key(), signalRecord, record.timestamp()), signalsSinkName)
     }
 
     /** Logs a signal with SL/TP details when present. */

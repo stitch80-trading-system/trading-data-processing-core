@@ -80,12 +80,16 @@ data class KafkaConfig(
     val schemaRegistryUrl: String,
     val applicationId: String,
     val inputTopicPatterns: List<String>,
+    val realtimeTopicPatterns: List<String>,
+    val backtestTopicPatterns: List<String>,
     val outputTopic: String,
     val signalsTopic: String,
+    val backtestOutputTopic: String,
     val outputTopicPartitions: Int,
     val outputTopicReplicationFactor: Short,
     val outputTopicRetentionMs: Long,
     val signalsTopicRetentionMs: Long,
+    val maxSignalAgeMs: Long,
     val processingGuarantee: String,
     val numStreamThreads: Int,
     val commitIntervalMs: Long,
@@ -94,24 +98,33 @@ data class KafkaConfig(
     val metadataMaxAgeMs: Long
 ) {
     companion object {
-        fun from(config: Config) = KafkaConfig(
-            bootstrapServers = config.getString("bootstrap-servers"),
-            schemaRegistryUrl = config.getString("schema-registry-url"),
-            applicationId = config.getString("application-id"),
-            inputTopicPatterns = config.getStringList("input-topic-patterns"),
-            outputTopic = config.getString("output-topic"),
-            signalsTopic = config.getString("signals-topic"),
-            outputTopicPartitions = config.getInt("output-topic-partitions"),
-            outputTopicReplicationFactor = config.getInt("output-topic-replication-factor").toShort(),
-            outputTopicRetentionMs = config.getLong("output-topic-retention-ms"),
-            signalsTopicRetentionMs = config.getLong("signals-topic-retention-ms"),
-            processingGuarantee = config.getString("processing-guarantee"),
-            numStreamThreads = config.getInt("num-stream-threads"),
-            commitIntervalMs = config.getLong("commit-interval-ms"),
-            cacheMaxBytes = config.getLong("cache-max-bytes"),
-            stateDir = config.getString("state-dir"),
-            metadataMaxAgeMs = config.getLong("metadata-max-age-ms")
-        )
+        fun from(config: Config): KafkaConfig {
+            val realtimePatterns = config.getStringList("realtime-topic-patterns").toList()
+            val backtestPatterns = config.getStringList("backtest-topic-patterns").toList()
+
+            return KafkaConfig(
+                bootstrapServers = config.getString("bootstrap-servers"),
+                schemaRegistryUrl = config.getString("schema-registry-url"),
+                applicationId = config.getString("application-id"),
+                inputTopicPatterns = realtimePatterns + backtestPatterns,
+                realtimeTopicPatterns = realtimePatterns,
+                backtestTopicPatterns = backtestPatterns,
+                outputTopic = config.getString("output-topic"),
+                signalsTopic = config.getString("signals-topic"),
+                backtestOutputTopic = config.getString("backtest-output-topic"),
+                outputTopicPartitions = config.getInt("output-topic-partitions"),
+                outputTopicReplicationFactor = config.getInt("output-topic-replication-factor").toShort(),
+                outputTopicRetentionMs = config.getLong("output-topic-retention-ms"),
+                signalsTopicRetentionMs = config.getLong("signals-topic-retention-ms"),
+                maxSignalAgeMs = config.getLong("max-signal-age-ms"),
+                processingGuarantee = config.getString("processing-guarantee"),
+                numStreamThreads = config.getInt("num-stream-threads"),
+                commitIntervalMs = config.getLong("commit-interval-ms"),
+                cacheMaxBytes = config.getLong("cache-max-bytes"),
+                stateDir = config.getString("state-dir"),
+                metadataMaxAgeMs = config.getLong("metadata-max-age-ms")
+            )
+        }
     }
 }
 
