@@ -4,6 +4,8 @@ import com.stitch80.processing.config.AppConfig
 import com.stitch80.processing.config.HtfVetoConfig
 import com.stitch80.processing.config.SignalConfig
 import com.stitch80.processing.health.HealthServer
+import com.stitch80.processing.kafka.CopartitionValidator
+import com.stitch80.processing.kafka.OverrideKeyValidator
 import com.stitch80.processing.kafka.TopicManager
 import com.stitch80.processing.metrics.MetricsServer
 import com.stitch80.processing.serialization.CandleTimestampExtractor
@@ -19,7 +21,6 @@ import org.apache.kafka.streams.processor.api.ProcessorSupplier
 import org.apache.kafka.streams.state.Stores
 import java.util.*
 import java.util.concurrent.CountDownLatch
-import java.util.regex.Pattern
 
 private val logger = KotlinLogging.logger {}
 
@@ -30,10 +31,18 @@ fun main() {
     logger.info { "Configuration loaded. Default signal mode: ${config.signal.mode}" }
     logConfigOverrides(config)
 
+    if (!config.kafka.backtestBranchEnabled) {
+        logger.info { "Backtest branch DISABLED — no hist.* consumption, no backtest state store." }
+    }
+
     // Ensure output topics exist before starting Streams
+    val enrichedTopics = buildList {
+        add(config.kafka.outputTopic)
+        if (config.kafka.backtestBranchEnabled) add(config.kafka.backtestOutputTopic)
+    }
     TopicManager.ensureTopicsExist(
         bootstrapServers = config.kafka.bootstrapServers,
-        requiredTopics = listOf(config.kafka.outputTopic, config.kafka.backtestOutputTopic),
+        requiredTopics = enrichedTopics,
         partitions = config.kafka.outputTopicPartitions,
         replicationFactor = config.kafka.outputTopicReplicationFactor,
         retentionMs = config.kafka.outputTopicRetentionMs
@@ -46,8 +55,34 @@ fun main() {
         retentionMs = config.kafka.signalsTopicRetentionMs
     )
 
+    // The HTF veto reads higher-TF state from the task-local store, which requires all
+    // kline topics of a symbol to have equal partition counts. Fail fast if they drifted.
+    if (System.getenv("COPARTITION_CHECK").equals("false", ignoreCase = true)) {
+        logger.warn { "COPARTITION_CHECK=false — skipping kline co-partitioning validation" }
+    } else {
+        CopartitionValidator.ensureCopartitioned(
+            bootstrapServers = config.kafka.bootstrapServers,
+            patterns = config.kafka.inputTopicPatterns
+        )
+    }
+
+    // Per-symbol override keys are exact-match against on-wire symbols; a stale or
+    // typo'd key (e.g. "GOLD:1d" for HIP-3 symbol "XYZ:GOLD") silently deactivates
+    // its tuning. Advisory only — warns and continues.
+    OverrideKeyValidator.warnOnUnmatchableKeys(
+        bootstrapServers = config.kafka.bootstrapServers,
+        patterns = config.kafka.inputTopicPatterns,
+        sections = mapOf(
+            "signal" to config.signalOverrides.keys,
+            "ema-wave" to config.emaWaveOverrides.keys
+        )
+    )
+
+    // Metrics server (registry must exist before the topology so processors can register counters)
+    val metricsServer = MetricsServer(config.metrics)
+
     // Build topology using the Processor API
-    val topology = buildTopology(config)
+    val topology = buildTopology(config, metricsServer)
     logger.info { "Topology:\n${topology.describe()}" }
 
     // Kafka Streams properties
@@ -69,9 +104,6 @@ fun main() {
 
     // Health server
     val healthServer = HealthServer(config.health, streams)
-
-    // Metrics server
-    val metricsServer = MetricsServer(config.metrics)
 
     // Shutdown hook
     val latch = CountDownLatch(1)
@@ -143,7 +175,7 @@ private const val BACKTEST_PROCESSOR_NAME = "backtest-processor"
  *     → enriched-backtest-sink (enriched.klines.backtest)
  *     [no signals — backtest data never generates live trading signals]
  */
-private fun buildTopology(config: AppConfig): Topology {
+private fun buildTopology(config: AppConfig, metricsServer: MetricsServer? = null): Topology {
     val topology = Topology()
 
     val timestampExtractor = CandleTimestampExtractor()
@@ -168,14 +200,11 @@ private fun buildTopology(config: AppConfig): Topology {
 
     topology.addStateStore(realtimeStore)
 
-    val realtimePattern = config.kafka.realtimeTopicPatterns
-        .joinToString("|") { it.replace(".", "\\.").replace("*", ".*") }
-
     topology.addSource(
         Topology.AutoOffsetReset.EARLIEST,
         timestampExtractor,
         "realtime-source",
-        Pattern.compile(realtimePattern)
+        CopartitionValidator.topicPattern(config.kafka.realtimeTopicPatterns)
     )
 
     topology.addProcessor(
@@ -186,7 +215,8 @@ private fun buildTopology(config: AppConfig): Topology {
                 stateStoreName = IndicatorProcessor.STATE_STORE_NAME,
                 enrichedSinkName = IndicatorProcessor.ENRICHED_SINK_NAME,
                 signalsSinkName = IndicatorProcessor.SIGNALS_SINK_NAME,
-                maxSignalAgeMs = config.kafka.maxSignalAgeMs
+                maxSignalAgeMs = config.kafka.maxSignalAgeMs,
+                htfStateMissingCounter = metricsServer?.htfVetoMissingState
             )
         },
         "realtime-source"
@@ -215,6 +245,12 @@ private fun buildTopology(config: AppConfig): Topology {
     // BACKTEST BRANCH
     // ══════════════════════════════════════════════
 
+    // Skipped entirely on live-only deployments (production): no source, no processor,
+    // no RocksDB store, no changelog topic.
+    if (!config.kafka.backtestBranchEnabled) {
+        return topology
+    }
+
     val backtestStore = Stores.keyValueStoreBuilder(
         Stores.persistentKeyValueStore(IndicatorProcessor.BACKTEST_STATE_STORE_NAME),
         Serdes.String(),
@@ -223,14 +259,11 @@ private fun buildTopology(config: AppConfig): Topology {
 
     topology.addStateStore(backtestStore)
 
-    val backtestPattern = config.kafka.backtestTopicPatterns
-        .joinToString("|") { it.replace(".", "\\.").replace("*", ".*") }
-
     topology.addSource(
         Topology.AutoOffsetReset.EARLIEST,
         timestampExtractor,
         "backtest-source",
-        Pattern.compile(backtestPattern)
+        CopartitionValidator.topicPattern(config.kafka.backtestTopicPatterns)
     )
 
     topology.addProcessor(
@@ -242,7 +275,8 @@ private fun buildTopology(config: AppConfig): Topology {
                 enrichedSinkName = IndicatorProcessor.ENRICHED_BACKTEST_SINK_NAME,
                 signalsSinkName = null,  // no signals from backtest
                 maxSignalAgeMs = Long.MAX_VALUE,
-                resetOnWarmup = true     // backtest: reset state on warmup replay for idempotent rebuilds
+                resetOnWarmup = true,    // backtest: reset state on warmup replay for idempotent rebuilds
+                htfStateMissingCounter = metricsServer?.htfVetoMissingState
             )
         },
         "backtest-source"

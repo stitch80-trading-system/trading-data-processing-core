@@ -174,6 +174,90 @@
       "doc": "Hidden bearish divergence detected at this candle"
     },
     {
+      "name": "ema34High",
+      "type": ["null", "double"],
+      "default": null,
+      "doc": "EMA Wave: EMA(34) on High price (ribbon upper boundary)"
+    },
+    {
+      "name": "ema34Close",
+      "type": ["null", "double"],
+      "default": null,
+      "doc": "EMA Wave: EMA(34) on Close price (ribbon midline)"
+    },
+    {
+      "name": "ema34Low",
+      "type": ["null", "double"],
+      "default": null,
+      "doc": "EMA Wave: EMA(34) on Low price (ribbon lower boundary)"
+    },
+    {
+      "name": "ema8",
+      "type": ["null", "double"],
+      "default": null,
+      "doc": "EMA Wave: EMA(8) fast signal line on Close"
+    },
+    {
+      "name": "ema21",
+      "type": ["null", "double"],
+      "default": null,
+      "doc": "EMA Wave: EMA(21) slow signal line on Close"
+    },
+    {
+      "name": "adx",
+      "type": ["null", "double"],
+      "default": null,
+      "doc": "Average Directional Index (regime filter)"
+    },
+    {
+      "name": "ewSignal",
+      "type": ["null", "string"],
+      "default": null,
+      "doc": "EMA Wave signal: BUY, SELL, or null"
+    },
+    {
+      "name": "ewSignalType",
+      "type": ["null", "string"],
+      "default": null,
+      "doc": "EMA Wave signal trigger type: BULLISH_ENGULFING, BEARISH_ENGULFING, BULLISH_HAMMER, BEARISH_HAMMER, INSIDE_BAR_BREAKOUT, RIBBON_MIDPOINT, EMA21_CONFLUENCE, VOLUME_CONFIRMED"
+    },
+    {
+      "name": "ewSlStrategy",
+      "type": ["null", "string"],
+      "default": null,
+      "doc": "EMA Wave stop-loss strategy: ATR_OFFSET, RECENT_SWING, RIBBON_OFFSET"
+    },
+    {
+      "name": "ewSlPct",
+      "type": ["null", "double"],
+      "default": null,
+      "doc": "EMA Wave stop-loss distance as percentage from entry price"
+    },
+    {
+      "name": "ewSlPrice",
+      "type": ["null", "double"],
+      "default": null,
+      "doc": "EMA Wave initial stop-loss price level"
+    },
+    {
+      "name": "ewTp1Price",
+      "type": ["null", "double"],
+      "default": null,
+      "doc": "EMA Wave take-profit level 1 price"
+    },
+    {
+      "name": "ewTp2Price",
+      "type": ["null", "double"],
+      "default": null,
+      "doc": "EMA Wave take-profit level 2 price"
+    },
+    {
+      "name": "ewTp3Price",
+      "type": ["null", "double"],
+      "default": null,
+      "doc": "EMA Wave take-profit level 3 price"
+    },
+    {
       "name": "processingTime",
       "type": "long",
       "doc": "When this record was processed (ms since epoch)"

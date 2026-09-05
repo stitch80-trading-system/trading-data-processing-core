@@ -72,6 +72,15 @@ kotlin {
 
 application {
     mainClass.set("com.stitch80.processing.MainKt")
+
+    // Heap ceiling. RocksDB sits *outside* this — each stream task holds a store instance
+    // with a 50 MB block cache plus write buffers, so budget ~300-400 MB off-heap on top
+    // and expect process RSS near 1.2 GB.
+    // Override without rebuilding: JAVA_OPTS="-Xmx1g" bin/trading-data-processing-core
+    applicationDefaultJvmArgs = listOf(
+        "-Xmx768m",
+        "-XX:MaxMetaspaceSize=256m"
+    )
 }
 
 avro {

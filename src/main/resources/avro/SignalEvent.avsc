@@ -74,6 +74,12 @@
       "type": ["null", "double"],
       "default": null,
       "doc": "Take-profit level 3 price"
+    },
+    {
+      "name": "signalSource",
+      "type": ["null", "string"],
+      "default": null,
+      "doc": "Signal source strategy: DIVERGENCE_MOMENTUM or EMA_WAVE"
     }
   ]
 }

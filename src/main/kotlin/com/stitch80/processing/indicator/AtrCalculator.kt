@@ -11,15 +11,15 @@ import kotlin.math.max
  * True Range = max(high - low, |high - prevClose|, |low - prevClose|)
  * ATR = SMA of True Range over [length] periods.
  *
- * Uses `state.rsiPrevClose` as the previous bar's close price (set by RSI
- * calculator before ATR runs in the indicator computation order).
+ * Uses `state.prevClose` as the previous bar's close price — maintained by
+ * IndicatorProcessor at end-of-bar, and NaN on the first bar for a symbol-interval.
  */
 class AtrCalculator(private val config: AtrConfig) {
 
     fun calculate(high: Double, low: Double, state: IndicatorState) {
         // True Range: on the first bar we don't have a previous close,
         // so fall back to high - low (intrabar range).
-        val prevClose = state.rsiPrevClose
+        val prevClose = state.prevClose
         val tr = if (prevClose.isNaN()) {
             high - low
         } else {

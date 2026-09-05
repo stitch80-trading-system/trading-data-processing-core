@@ -25,7 +25,8 @@ object EnrichedRecordBuilder {
         candle: CandleInput,
         state: IndicatorState,
         divergence: DivergenceResult,
-        signal: SignalResult
+        signal: SignalResult,
+        emaWaveSignal: SignalResult = SignalResult()
     ): GenericRecord {
         val record = GenericData.Record(avroSchema)
 
@@ -51,7 +52,15 @@ object EnrichedRecordBuilder {
         record.put("ema50", if (state.ema50.isNaN()) null else state.ema50)
         record.put("atr", if (state.atrValue.isNaN()) null else state.atrValue)
 
-        // Signals
+        // EMA Wave indicators (null if not yet warmed up)
+        record.put("ema34High", if (state.emaWave34High.isNaN()) null else state.emaWave34High)
+        record.put("ema34Close", if (state.emaWave34Close.isNaN()) null else state.emaWave34Close)
+        record.put("ema34Low", if (state.emaWave34Low.isNaN()) null else state.emaWave34Low)
+        record.put("ema8", if (state.emaWave8.isNaN()) null else state.emaWave8)
+        record.put("ema21", if (state.emaWave21.isNaN()) null else state.emaWave21)
+        record.put("adx", if (state.adxValue.isNaN()) null else state.adxValue)
+
+        // Divergence+Momentum signals
         record.put("signal", signal.signal)
         record.put("signalType", signal.signalType)
 
@@ -64,6 +73,16 @@ object EnrichedRecordBuilder {
         record.put("tp1Price", signal.tp1Price)
         record.put("tp2Price", signal.tp2Price)
         record.put("tp3Price", signal.tp3Price)
+
+        // EMA Wave signals (separate from Divergence+Momentum)
+        record.put("ewSignal", emaWaveSignal.signal)
+        record.put("ewSignalType", emaWaveSignal.signalType)
+        record.put("ewSlStrategy", emaWaveSignal.slStrategy)
+        record.put("ewSlPct", emaWaveSignal.slPct)
+        record.put("ewSlPrice", emaWaveSignal.slPrice)
+        record.put("ewTp1Price", emaWaveSignal.tp1Price)
+        record.put("ewTp2Price", emaWaveSignal.tp2Price)
+        record.put("ewTp3Price", emaWaveSignal.tp3Price)
 
         // Divergences
         record.put("bullishDivergence", divergence.bullishDivergence)

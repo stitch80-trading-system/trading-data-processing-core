@@ -13,14 +13,15 @@ import com.stitch80.processing.state.IndicatorState
  *   5. Cooldown: prevents signal spam
  */
 data class SignalResult(
-    val signal: String? = null,      // "BUY", "SELL", or null
-    val signalType: String? = null,  // "DIVERGENCE", "MOMENTUM", "HIDDEN_DIVERGENCE"
-    val slStrategy: String? = null,  // "NONE", "FIXED_PCT", "ATR", "TIME_DECAY", or null (no signal)
-    val slPct: Double? = null,       // Stop-loss distance as percentage
-    val slPrice: Double? = null,     // Initial stop-loss price level
-    val tp1Price: Double? = null,    // Take-profit level 1 (conservative)
-    val tp2Price: Double? = null,    // Take-profit level 2 (standard)
-    val tp3Price: Double? = null     // Take-profit level 3 (extended)
+    val signal: String? = null,        // "BUY", "SELL", or null
+    val signalType: String? = null,    // "DIVERGENCE", "MOMENTUM", "HIDDEN_DIVERGENCE", "REVERSAL_CANDLE", etc.
+    val signalSource: String? = null,  // "DIVERGENCE_MOMENTUM" or "EMA_WAVE"
+    val slStrategy: String? = null,    // "NONE", "FIXED_PCT", "ATR", "TIME_DECAY", "ATR_OFFSET", etc.
+    val slPct: Double? = null,         // Stop-loss distance as percentage
+    val slPrice: Double? = null,       // Initial stop-loss price level
+    val tp1Price: Double? = null,      // Take-profit level 1 (conservative)
+    val tp2Price: Double? = null,      // Take-profit level 2 (standard)
+    val tp3Price: Double? = null       // Take-profit level 3 (extended)
 )
 
 class SignalDetector(private val config: SignalConfig) {
@@ -252,7 +253,7 @@ class SignalDetector(private val config: SignalConfig) {
         state.lastBuyBar = ind.barIndex
         state.lastSignalBar = ind.barIndex
         resetBuySetup(state)
-        return SignalResult(signal = "BUY", signalType = triggerType)
+        return SignalResult(signal = "BUY", signalType = triggerType, signalSource = "DIVERGENCE_MOMENTUM")
     }
 
     private fun checkSellSignal(
@@ -273,7 +274,7 @@ class SignalDetector(private val config: SignalConfig) {
         state.lastSellBar = ind.barIndex
         state.lastSignalBar = ind.barIndex
         resetSellSetup(state)
-        return SignalResult(signal = "SELL", signalType = triggerType)
+        return SignalResult(signal = "SELL", signalType = triggerType, signalSource = "DIVERGENCE_MOMENTUM")
     }
 
     // === INDIVIDUAL CHECKS ===

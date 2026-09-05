@@ -3,6 +3,9 @@ package com.stitch80.processing.metrics
 import com.stitch80.processing.config.MetricsConfig
 import io.micrometer.core.instrument.Counter
 import io.micrometer.core.instrument.Timer
+import io.micrometer.core.instrument.binder.jvm.*
+import io.micrometer.core.instrument.binder.system.ProcessorMetrics
+import io.micrometer.core.instrument.binder.system.UptimeMetrics
 import io.micrometer.prometheusmetrics.PrometheusConfig
 import io.micrometer.prometheusmetrics.PrometheusMeterRegistry
 import io.ktor.http.*
@@ -30,6 +33,23 @@ class MetricsServer(private val config: MetricsConfig) {
     val processingTime: Timer = registry.timer("processing.candle.duration")
     val buySignals: Counter = registry.counter("processing.signals.generated", "signal", "BUY")
     val sellSignals: Counter = registry.counter("processing.signals.generated", "signal", "SELL")
+
+    // Signals that passed the HTF veto unfiltered because the higher-TF state was absent.
+    // A sustained non-zero rate means the veto is silently disabled (co-partitioning drift).
+    val htfVetoMissingState: Counter = registry.counter("processing.htf_veto.missing_state")
+
+    init {
+        // JVM binders
+        JvmMemoryMetrics().bindTo(registry)       // heap + non-heap pools
+        JvmGcMetrics().bindTo(registry)           // GC pause duration + count
+        JvmHeapPressureMetrics().bindTo(registry) // GC overhead ratio
+        JvmThreadMetrics().bindTo(registry)       // live, daemon, peak threads
+        ClassLoaderMetrics().bindTo(registry)     // loaded / unloaded classes
+
+        // System binders
+        ProcessorMetrics().bindTo(registry)       // process CPU usage, system CPU usage
+        UptimeMetrics().bindTo(registry)          // process uptime + start time
+    }
 
     fun start() {
         if (!config.enabled) {

@@ -2,6 +2,7 @@ package com.stitch80.processing.topology
 
 import com.stitch80.processing.config.AppConfig
 import com.stitch80.processing.config.DirectionalStopLossConfig
+import com.stitch80.processing.config.EmaWaveConfig
 import com.stitch80.processing.config.SignalConfig
 import com.stitch80.processing.config.TpLevelConfig
 import com.stitch80.processing.divergence.DivergenceDetector
@@ -10,10 +11,13 @@ import com.stitch80.processing.divergence.PivotDetector
 import com.stitch80.processing.indicator.*
 import com.stitch80.processing.serialization.CandleInput
 import com.stitch80.processing.serialization.KlineMapper
+import com.stitch80.processing.signal.EmaWaveSignalDetector
 import com.stitch80.processing.signal.SignalDetector
 import com.stitch80.processing.signal.SignalResult
 import com.stitch80.processing.state.CandleSnapshot
 import com.stitch80.processing.state.IndicatorState
+import io.micrometer.core.instrument.Counter
+import java.time.Instant
 import mu.KotlinLogging
 import org.apache.avro.generic.GenericRecord
 import org.apache.kafka.streams.processor.api.Processor
@@ -39,7 +43,8 @@ class IndicatorProcessor(
     private val enrichedSinkName: String = ENRICHED_SINK_NAME,
     private val signalsSinkName: String? = SIGNALS_SINK_NAME,
     private val maxSignalAgeMs: Long = Long.MAX_VALUE,
-    private val resetOnWarmup: Boolean = false
+    private val resetOnWarmup: Boolean = false,
+    private val htfStateMissingCounter: Counter? = null
 ) : Processor<String, GenericRecord, String, GenericRecord> {
 
     private lateinit var context: ProcessorContext<String, GenericRecord>
@@ -60,7 +65,11 @@ class IndicatorProcessor(
         val signalConfig: SignalConfig,
         val pivotDetector: PivotDetector,
         val divergenceDetector: DivergenceDetector,
-        val signalDetector: SignalDetector
+        val signalDetector: SignalDetector,
+        val emaWaveConfig: EmaWaveConfig,
+        val emaWaveCalc: EmaWaveCalculator,
+        val emaWaveDetector: EmaWaveSignalDetector,
+        val adxCalc: AdxCalculator?
     )
 
     private val detectorsByKey = mutableMapOf<String, IntervalDetectors>()
@@ -73,14 +82,26 @@ class IndicatorProcessor(
      */
     private val warmupSkipKeys = mutableSetOf<String>()
 
+    /**
+     * HTF keys already warned about missing state — first miss per key logs WARN,
+     * repeats log DEBUG. Cleared when the state appears so a later regression warns again.
+     */
+    private val warnedHtfKeys = mutableSetOf<String>()
+
     private fun detectorsFor(symbol: String, interval: String): IntervalDetectors =
         detectorsByKey.computeIfAbsent("$symbol:$interval") {
             val cfg = appConfig.signalConfigFor(symbol, interval)
+            val ewCfg = appConfig.emaWaveConfigFor(symbol, interval)
             IntervalDetectors(
                 signalConfig = cfg,
                 pivotDetector = PivotDetector(cfg.divergence),
                 divergenceDetector = DivergenceDetector(cfg),
-                signalDetector = SignalDetector(cfg)
+                signalDetector = SignalDetector(cfg),
+                emaWaveConfig = ewCfg,
+                emaWaveCalc = EmaWaveCalculator(ewCfg.ribbon),
+                emaWaveDetector = EmaWaveSignalDetector(ewCfg),
+                adxCalc = if (ewCfg.enabled && ewCfg.regimeFilter.mode == "ADX")
+                    AdxCalculator(ewCfg.regimeFilter.adxPeriod) else null
             )
         }
 
@@ -158,17 +179,76 @@ class IndicatorProcessor(
             return
         }
 
-        // Only process closed candles
-        if (!candle.isClosed) return
-
-        // State key: "BTCUSDT:1h"
         val stateKey = "${candle.symbol}:${candle.interval}"
 
+        if (candle.isClosed) {
+            // Direct path: Binance closed candles, historical data, backtest warmup
+            processClosedCandle(candle, stateKey, record)
+        } else {
+            // Buffered path: Hyperliquid live updates (no isClosed from API)
+            bufferAndDetectClose(candle, stateKey, record)
+        }
+    }
+
+    /**
+     * Buffers the latest unclosed candle update per (symbol:interval) in the state store.
+     * When a candle arrives with a new openTime, the previously buffered candle is now
+     * closed and gets processed through the full indicator pipeline.
+     */
+    private fun bufferAndDetectClose(candle: CandleInput, stateKey: String, record: Record<String, GenericRecord>) {
+        val state = stateStore[stateKey] ?: IndicatorState()
+
+        // Detect close: new openTime means previous candle is finalized
+        if (state.bufferedCandleOpenTime != -1L && state.bufferedCandleOpenTime != candle.openTime) {
+            val closedCandle = CandleInput(
+                symbol = candle.symbol,
+                interval = candle.interval,
+                openTime = state.bufferedCandleOpenTime,
+                closeTime = state.bufferedCandleCloseTime,
+                open = state.bufferedCandleOpen,
+                high = state.bufferedCandleHigh,
+                low = state.bufferedCandleLow,
+                close = state.bufferedCandleClose,
+                baseVolume = state.bufferedCandleBaseVolume,
+                quoteVolume = state.bufferedCandleQuoteVolume,
+                numberOfTrades = state.bufferedCandleNumberOfTrades,
+                isClosed = true,
+            )
+            // Process the now-closed candle through the full indicator pipeline
+            processClosedCandle(closedCandle, stateKey, record, existingState = state)
+        }
+
+        // Buffer current candle (overwrite with latest values)
+        state.bufferedCandleOpenTime = candle.openTime
+        state.bufferedCandleCloseTime = candle.closeTime
+        state.bufferedCandleOpen = candle.open
+        state.bufferedCandleHigh = candle.high
+        state.bufferedCandleLow = candle.low
+        state.bufferedCandleClose = candle.close
+        state.bufferedCandleBaseVolume = candle.baseVolume
+        state.bufferedCandleQuoteVolume = candle.quoteVolume
+        state.bufferedCandleNumberOfTrades = candle.numberOfTrades
+
+        stateStore.put(stateKey, state)
+    }
+
+    /**
+     * Processes a closed candle through the full indicator + signal pipeline.
+     * This is the main processing path for both Binance (direct) and Hyperliquid (buffered).
+     *
+     * @param existingState pre-loaded state when called from bufferAndDetectClose to avoid double read
+     */
+    private fun processClosedCandle(
+        candle: CandleInput,
+        stateKey: String,
+        record: Record<String, GenericRecord>,
+        existingState: IndicatorState? = null,
+    ) {
         // === WARMUP HANDLING ===
         if (shouldSkipForWarmup(record, stateKey)) return
 
         // Load or create state
-        val state = stateStore[stateKey] ?: IndicatorState()
+        val state = existingState ?: stateStore[stateKey] ?: IndicatorState()
         state.barIndex++
 
         // === COMPUTE INDICATORS ===
@@ -185,11 +265,30 @@ class IndicatorProcessor(
         // AO
         aoCalc.calculate(candle.high, candle.low, state)
 
-        // ATR (uses state.rsiPrevClose which is set by RSI calculator above)
+        // ATR (uses state.prevClose, updated at end-of-bar below — see AtrCalculator)
         atrCalc.calculate(candle.high, candle.low, state)
 
         // Resolve per-symbol:interval detectors (lazily created, uses config overrides)
         val detectors = detectorsFor(candle.symbol, candle.interval)
+
+        // === EMA WAVE INDICATORS ===
+        // Store prev EMA 8/21 for crossover detection (must happen before update)
+        state.emaWavePrevEma8 = state.emaWave8
+        state.emaWavePrevEma21 = state.emaWave21
+
+        // EMA Wave ribbon (5 EMAs: 34 on High/Close/Low + 8/21 on Close)
+        detectors.emaWaveCalc.calculate(candle.high, candle.close, candle.low, state)
+
+        // ADX (only when EMA Wave enabled with ADX regime filter)
+        detectors.adxCalc?.calculate(candle.high, candle.low, state)
+
+        // ATR SMA buffer for EMA Wave ATR regime filter
+        if (!state.atrValue.isNaN() && detectors.emaWaveConfig.enabled) {
+            state.emaWaveAtrSmaBuffer.add(state.atrValue)
+            if (state.emaWaveAtrSmaBuffer.size > detectors.emaWaveConfig.regimeFilter.atrPercentilePeriod) {
+                state.emaWaveAtrSmaBuffer.removeAt(0)
+            }
+        }
 
         // RSI rebound buffer (rolling window of RSI for momentum detection)
         if (!state.rsiValue.isNaN()) {
@@ -221,6 +320,22 @@ class IndicatorProcessor(
             signal = computeTakeProfit(signal, candle.close, state.atrValue, detectors.signalConfig)
         }
 
+        // === EMA WAVE SIGNAL DETECTION ===
+        val volume = candle.baseVolume.toDoubleOrNull() ?: 0.0
+        var emaWaveSignal = detectors.emaWaveDetector.detect(
+            state, candle.open, candle.close, candle.high, candle.low, volume
+        )
+
+        // Attach SL for EMA Wave signal
+        if (emaWaveSignal.signal != null) {
+            emaWaveSignal = computeEmaWaveStopLoss(
+                emaWaveSignal, candle.close, state, detectors.emaWaveConfig
+            )
+        }
+
+        // === EMA WAVE TRAILING SL & POSITION MANAGEMENT ===
+        emaWaveSignal = updateEmaWavePosition(emaWaveSignal, candle, state, detectors.emaWaveConfig)
+
         // === UPDATE PREVIOUS CANDLE STATE (for next iteration's confirmation filters) ===
         state.prevPrevRsi = state.prevRsi
         state.prevRsi = state.rsiValue
@@ -233,15 +348,21 @@ class IndicatorProcessor(
         stateStore.put(stateKey, state)
 
         // === BUILD ENRICHED OUTPUT ===
-        val enriched = EnrichedRecordBuilder.build(candle, state, divergence, signal)
+        val enriched = EnrichedRecordBuilder.build(candle, state, divergence, signal, emaWaveSignal)
 
         // Forward enriched record to the configured enriched sink (all candles)
         context.forward(Record(record.key(), enriched, record.timestamp()), enrichedSinkName)
 
-        // Forward signal to signals-sink (only when BUY/SELL detected, sink configured, and candle is recent)
+        // Forward Divergence+Momentum signal to signals-sink
         forwardSignal(signal, candle, record)
 
+        // Forward EMA Wave signal to signals-sink (only when forward-signals is enabled)
+        if (detectors.emaWaveConfig.forwardSignals) {
+            forwardSignal(emaWaveSignal, candle, record)
+        }
+
         logSignal(signal, candle, state)
+        logSignal(emaWaveSignal, candle, state)
     }
 
     /**
@@ -265,9 +386,20 @@ class IndicatorProcessor(
 
         val htfKey = "$symbol:${veto.higherInterval}"
         val htfState = stateStore[htfKey] ?: run {
-            logger.debug { "HTF veto: no state for $htfKey, passing ${signal.signal} through" }
+            htfStateMissingCounter?.increment()
+            if (warnedHtfKeys.add(htfKey)) {
+                logger.warn {
+                    "HTF veto enabled but no state for $htfKey — passing ${signal.signal} through " +
+                            "unvetoed. Expected only until the first $htfKey candle is processed; " +
+                            "if it persists, the $htfKey candles are likely landing on another task " +
+                            "(co-partitioning drift). Further occurrences logged at DEBUG."
+                }
+            } else {
+                logger.debug { "HTF veto: no state for $htfKey, passing ${signal.signal} through" }
+            }
             return signal
         }
+        warnedHtfKeys.remove(htfKey)
 
         val vetoed = when (signal.signal) {
             "BUY" -> {
@@ -319,19 +451,20 @@ class IndicatorProcessor(
     private fun checkPendingVeto(
         state: IndicatorState,
         symbol: String,
-        config: SignalConfig
+        config: SignalConfig,
+        candleCloseTime: Long
     ): SignalResult {
         val pendingSignal = state.pendingVetoSignal ?: return SignalResult()
 
         // Expire if past the original setup window
         if (state.pendingVetoExpiry >= 0 && state.barIndex > state.pendingVetoExpiry) {
-            logger.debug { "Pending veto expired for $symbol: $pendingSignal at bar ${state.barIndex}" }
+            logger.debug { "Pending veto expired for $symbol: $pendingSignal at bar ${state.barIndex} (${Instant.ofEpochMilli(candleCloseTime)})" }
             clearPendingVeto(state)
             return SignalResult()
         }
 
         // Re-check HTF veto with current higher-TF state
-        val pendingResult = SignalResult(pendingSignal, state.pendingVetoSignalType)
+        val pendingResult = SignalResult(pendingSignal, state.pendingVetoSignalType, state.pendingVetoSignalSource)
         val vetoCheck = applyHtfVeto(pendingResult, symbol, config)
 
         if (vetoCheck.signal != null) {
@@ -344,7 +477,7 @@ class IndicatorProcessor(
             clearPendingVeto(state)
             logger.debug {
                 "Pending veto cleared: emitting deferred ${vetoCheck.signal} " +
-                        "(${vetoCheck.signalType}) for $symbol at bar ${state.barIndex}"
+                        "(${vetoCheck.signalType}) for $symbol at bar ${state.barIndex} (${Instant.ofEpochMilli(candleCloseTime)})"
             }
             return vetoCheck
         }
@@ -355,6 +488,7 @@ class IndicatorProcessor(
     private fun clearPendingVeto(state: IndicatorState) {
         state.pendingVetoSignal = null
         state.pendingVetoSignalType = null
+        state.pendingVetoSignalSource = null
         state.pendingVetoExpiry = -1
     }
 
@@ -371,7 +505,7 @@ class IndicatorProcessor(
         detectors: IntervalDetectors
     ): SignalResult {
         // First, check if a previously vetoed signal can now be emitted
-        val pendingSignal = checkPendingVeto(state, candle.symbol, detectors.signalConfig)
+        val pendingSignal = checkPendingVeto(state, candle.symbol, detectors.signalConfig, candle.closeTime)
         if (pendingSignal.signal != null) return pendingSignal
 
         // Save setup window expiry before detection — the detector clears it
@@ -391,7 +525,7 @@ class IndicatorProcessor(
         if (rawSignal.signal != null) {
             logger.debug {
                 "Pre-veto signal: ${rawSignal.signal} (${rawSignal.signalType}) for " +
-                        "${candle.symbol}:${candle.interval} at bar ${state.barIndex}, " +
+                        "${candle.symbol}:${candle.interval} at bar ${state.barIndex} (${Instant.ofEpochMilli(candle.closeTime)}), " +
                         "htfVeto.enabled=${detectors.signalConfig.htfVeto.enabled}"
             }
         }
@@ -426,6 +560,7 @@ class IndicatorProcessor(
     ) {
         state.pendingVetoSignal = rawSignal.signal
         state.pendingVetoSignalType = rawSignal.signalType
+        state.pendingVetoSignalSource = rawSignal.signalSource
         state.pendingVetoExpiry = when (rawSignal.signal) {
             "BUY" -> savedSetupBuyExpiry
             "SELL" -> savedSetupSellExpiry
@@ -433,7 +568,8 @@ class IndicatorProcessor(
         }
         logger.debug {
             "HTF veto deferred: ${rawSignal.signal} (${rawSignal.signalType}) for " +
-                    "${candle.symbol}:${candle.interval}, pending until bar ${state.pendingVetoExpiry}"
+                    "${candle.symbol}:${candle.interval}, pending until bar ${state.pendingVetoExpiry} " +
+                    "(deferred at ${Instant.ofEpochMilli(candle.closeTime)})"
         }
     }
 
@@ -457,11 +593,12 @@ class IndicatorProcessor(
     /** Logs a signal with SL/TP details when present. */
     private fun logSignal(signal: SignalResult, candle: CandleInput, state: IndicatorState) {
         if (signal.signal == null) return
+        val source = signal.signalSource ?: "UNKNOWN"
         logger.info {
             buildString {
                 append(
-                    "Signal ${signal.signal} (${signal.signalType}) for ${candle.symbol}:${candle.interval} " +
-                            "at bar ${state.barIndex}, close=${candle.close}, RSI=${String.format("%.2f", state.rsiValue)}"
+                    "[$source] Signal ${signal.signal} (${signal.signalType}) for ${candle.symbol}:${candle.interval} " +
+                            "at bar ${state.barIndex} (${Instant.ofEpochMilli(candle.closeTime)}), close=${candle.close}, RSI=${String.format("%.2f", state.rsiValue)}"
                 )
                 if (signal.slStrategy != null && signal.slStrategy != "NONE") {
                     append(
@@ -479,6 +616,259 @@ class IndicatorProcessor(
                 }
             }
         }
+    }
+
+    /**
+     * Computes stop-loss for an EMA Wave signal.
+     *
+     * Strategies:
+     * - ATR_OFFSET: SL = EMA(34 Low) - atrMultiplier * ATR (BUY), EMA(34 High) + atrMultiplier * ATR (SELL)
+     * - RECENT_SWING: Nearest swing low/high beyond ribbon (uses pivot candle buffer)
+     * - RIBBON_OFFSET: SL = EMA(34 Low) - ribbonOffsetMultiplier * ribbon_width (BUY), opposite for SELL
+     */
+    private fun computeEmaWaveStopLoss(
+        signal: SignalResult,
+        entryPrice: Double,
+        state: IndicatorState,
+        config: EmaWaveConfig
+    ): SignalResult {
+        val slConfig = config.stopLoss
+        val atr = state.atrValue
+        val ribbonWidth = state.emaWave34High - state.emaWave34Low
+
+        val slPrice: Double = when (slConfig.strategy) {
+            "ATR_OFFSET" -> {
+                if (atr.isNaN()) return signal.copy(slStrategy = "ATR_OFFSET")
+                when (signal.signal) {
+                    "BUY" -> state.emaWave34Low - slConfig.atrMultiplier * atr
+                    "SELL" -> state.emaWave34High + slConfig.atrMultiplier * atr
+                    else -> return signal
+                }
+            }
+
+            "RECENT_SWING" -> {
+                // Scan pivot candle buffer for nearest swing beyond ribbon
+                val pivots = state.pivotCandleBuffer
+                val lookback = slConfig.swingLookback
+                val startIdx = (pivots.size - lookback).coerceAtLeast(0)
+                val candidates = pivots.subList(startIdx, pivots.size)
+
+                when (signal.signal) {
+                    "BUY" -> {
+                        // Find lowest low below ribbon
+                        val swingLow = candidates
+                            .filter { it.low < state.emaWave34Low }
+                            .minByOrNull { it.low }
+                            ?.low
+                        swingLow ?: run {
+                            // Fallback to ATR_OFFSET if no swing found
+                            if (atr.isNaN()) return signal.copy(slStrategy = "RECENT_SWING")
+                            state.emaWave34Low - slConfig.atrMultiplier * atr
+                        }
+                    }
+
+                    "SELL" -> {
+                        val swingHigh = candidates
+                            .filter { it.high > state.emaWave34High }
+                            .maxByOrNull { it.high }
+                            ?.high
+                        swingHigh ?: run {
+                            if (atr.isNaN()) return signal.copy(slStrategy = "RECENT_SWING")
+                            state.emaWave34High + slConfig.atrMultiplier * atr
+                        }
+                    }
+
+                    else -> return signal
+                }
+            }
+
+            "RIBBON_OFFSET" -> {
+                when (signal.signal) {
+                    "BUY" -> state.emaWave34Low - slConfig.ribbonOffsetMultiplier * ribbonWidth
+                    "SELL" -> state.emaWave34High + slConfig.ribbonOffsetMultiplier * ribbonWidth
+                    else -> return signal
+                }
+            }
+
+            else -> return signal.copy(slStrategy = slConfig.strategy)
+        }
+
+        val slPct = abs(entryPrice - slPrice) / entryPrice * 100.0
+
+        return signal.copy(
+            slStrategy = slConfig.strategy,
+            slPct = slPct,
+            slPrice = slPrice
+        )
+    }
+
+    /**
+     * Manages EMA Wave position tracking and trailing stop-loss.
+     *
+     * Called on EVERY bar (not just signal bars). Handles:
+     * 1. Opening new positions when entry signals fire
+     * 2. Updating highest-high / lowest-low since entry
+     * 3. Computing and updating trailing SL based on configured strategy
+     * 4. Emitting EXIT signals when trailing SL is hit
+     */
+    private fun updateEmaWavePosition(
+        emaWaveSignal: SignalResult,
+        candle: CandleInput,
+        state: IndicatorState,
+        config: EmaWaveConfig
+    ): SignalResult {
+        val trailConfig = config.trailingSl
+
+        // --- Handle new entry signal: open/update position ---
+        if (emaWaveSignal.signal == "BUY" || emaWaveSignal.signal == "SELL") {
+            state.emaWaveActivePosition = if (emaWaveSignal.signal == "BUY") "LONG" else "SHORT"
+            state.emaWaveEntryPrice = candle.close
+            state.emaWaveHighestHighSinceEntry = candle.high
+            state.emaWaveLowestLowSinceEntry = candle.low
+            state.emaWaveInitialSlPrice = emaWaveSignal.slPrice ?: Double.NaN
+            state.emaWaveCurrentTrailSl = emaWaveSignal.slPrice ?: Double.NaN
+            return emaWaveSignal // Return the original BUY/SELL signal
+        }
+
+        // --- No active position → nothing to trail ---
+        if (state.emaWaveActivePosition == "NONE") return emaWaveSignal
+        if (state.emaWaveEntryPrice.isNaN()) return emaWaveSignal
+
+        // --- Update price extremes since entry ---
+        if (!state.emaWaveHighestHighSinceEntry.isNaN()) {
+            state.emaWaveHighestHighSinceEntry = maxOf(state.emaWaveHighestHighSinceEntry, candle.high)
+        }
+        if (!state.emaWaveLowestLowSinceEntry.isNaN()) {
+            state.emaWaveLowestLowSinceEntry = minOf(state.emaWaveLowestLowSinceEntry, candle.low)
+        }
+
+        // --- Skip trailing SL computation if strategy is NONE ---
+        if (trailConfig.strategy == "NONE") return emaWaveSignal
+
+        // --- Compute candidate trailing SL ---
+        val candidateSl = computeTrailingSl(state, config)
+        if (!candidateSl.isNaN() && !state.emaWaveCurrentTrailSl.isNaN()) {
+            // Only move SL in favorable direction (never widen the stop)
+            when (state.emaWaveActivePosition) {
+                "LONG" -> if (candidateSl > state.emaWaveCurrentTrailSl) {
+                    state.emaWaveCurrentTrailSl = candidateSl
+                }
+                "SHORT" -> if (candidateSl < state.emaWaveCurrentTrailSl) {
+                    state.emaWaveCurrentTrailSl = candidateSl
+                }
+            }
+        } else if (!candidateSl.isNaN() && state.emaWaveCurrentTrailSl.isNaN()) {
+            // Initialize trailing SL if not set yet
+            state.emaWaveCurrentTrailSl = candidateSl
+        }
+
+        // --- Check if trailing SL is hit ---
+        if (state.emaWaveCurrentTrailSl.isNaN()) return emaWaveSignal
+
+        val slHit = when (state.emaWaveActivePosition) {
+            "LONG" -> candle.low <= state.emaWaveCurrentTrailSl
+            "SHORT" -> candle.high >= state.emaWaveCurrentTrailSl
+            else -> false
+        }
+
+        if (slHit) {
+            val exitSignal = if (state.emaWaveActivePosition == "LONG") "EXIT_LONG" else "EXIT_SHORT"
+            val exitType = "TRAILING_SL_${trailConfig.strategy}"
+            val exitSlPrice = state.emaWaveCurrentTrailSl
+
+            // Reset position state
+            resetEmaWavePosition(state)
+
+            return SignalResult(
+                signal = exitSignal,
+                signalType = exitType,
+                signalSource = "EMA_WAVE",
+                slPrice = exitSlPrice
+            )
+        }
+
+        return emaWaveSignal
+    }
+
+    /**
+     * Computes the candidate trailing SL price based on the configured strategy.
+     * Returns NaN if the strategy cannot compute a value (missing data).
+     */
+    private fun computeTrailingSl(state: IndicatorState, config: EmaWaveConfig): Double {
+        val trailConfig = config.trailingSl
+        val atr = state.atrValue
+
+        return when (trailConfig.strategy) {
+            "RIBBON_TRAIL" -> {
+                if (atr.isNaN()) Double.NaN
+                else when (state.emaWaveActivePosition) {
+                    "LONG" -> state.emaWave34Low - trailConfig.ribbonAtrMultiplier * atr
+                    "SHORT" -> state.emaWave34High + trailConfig.ribbonAtrMultiplier * atr
+                    else -> Double.NaN
+                }
+            }
+
+            "EMA21_TRAIL" -> {
+                // Only activate trailing after reaching profit threshold
+                val profitPct = when (state.emaWaveActivePosition) {
+                    "LONG" -> (state.emaWaveHighestHighSinceEntry - state.emaWaveEntryPrice) /
+                            state.emaWaveEntryPrice * 100.0
+                    "SHORT" -> (state.emaWaveEntryPrice - state.emaWaveLowestLowSinceEntry) /
+                            state.emaWaveEntryPrice * 100.0
+                    else -> 0.0
+                }
+                if (profitPct >= trailConfig.ema21ProfitThreshold && !state.emaWave21.isNaN()) {
+                    state.emaWave21
+                } else {
+                    Double.NaN // Keep initial SL until profit threshold reached
+                }
+            }
+
+            "STEP_TRAILING" -> {
+                // Move SL in R-multiple steps: at 1R profit → breakeven, at 2R → +1R, etc.
+                if (state.emaWaveInitialSlPrice.isNaN()) return Double.NaN
+                val r = abs(state.emaWaveEntryPrice - state.emaWaveInitialSlPrice)
+                if (r < 0.001) return Double.NaN
+
+                val profitInR = when (state.emaWaveActivePosition) {
+                    "LONG" -> (state.emaWaveHighestHighSinceEntry - state.emaWaveEntryPrice) / r
+                    "SHORT" -> (state.emaWaveEntryPrice - state.emaWaveLowestLowSinceEntry) / r
+                    else -> 0.0
+                }
+                val steps = profitInR.toInt() // floor: 1R→1, 2R→2, etc.
+                if (steps < 1) Double.NaN
+                else when (state.emaWaveActivePosition) {
+                    // At 1R profit: SL → entry (breakeven). At 2R: SL → entry + 1R, etc.
+                    "LONG" -> state.emaWaveEntryPrice + (steps - 1) * r
+                    "SHORT" -> state.emaWaveEntryPrice - (steps - 1) * r
+                    else -> Double.NaN
+                }
+            }
+
+            "CHANDELIER" -> {
+                // Classic chandelier trailing: highest high - N×ATR (for longs)
+                if (atr.isNaN()) Double.NaN
+                else when (state.emaWaveActivePosition) {
+                    "LONG" -> state.emaWaveHighestHighSinceEntry - trailConfig.chandelierAtrMultiplier * atr
+                    "SHORT" -> state.emaWaveLowestLowSinceEntry + trailConfig.chandelierAtrMultiplier * atr
+                    else -> Double.NaN
+                }
+            }
+
+            else -> Double.NaN
+        }
+    }
+
+    /**
+     * Resets all EMA Wave position tracking state.
+     */
+    private fun resetEmaWavePosition(state: IndicatorState) {
+        state.emaWaveActivePosition = "NONE"
+        state.emaWaveEntryPrice = Double.NaN
+        state.emaWaveHighestHighSinceEntry = Double.NaN
+        state.emaWaveLowestLowSinceEntry = Double.NaN
+        state.emaWaveCurrentTrailSl = Double.NaN
+        state.emaWaveInitialSlPrice = Double.NaN
     }
 
     /**

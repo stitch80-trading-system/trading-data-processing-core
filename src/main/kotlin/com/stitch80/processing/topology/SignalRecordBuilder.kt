@@ -41,6 +41,9 @@ object SignalRecordBuilder {
         record.put("tp2Price", signal.tp2Price)
         record.put("tp3Price", signal.tp3Price)
 
+        // Signal source (strategy identifier)
+        record.put("signalSource", signal.signalSource)
+
         return record
     }
 }
