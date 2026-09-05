@@ -1,8 +1,6 @@
 package com.stitch80.processing
 
 import com.stitch80.processing.config.AppConfig
-import com.stitch80.processing.config.HtfVetoConfig
-import com.stitch80.processing.config.SignalConfig
 import com.stitch80.processing.health.HealthServer
 import com.stitch80.processing.kafka.CopartitionValidator
 import com.stitch80.processing.kafka.OverrideKeyValidator
@@ -28,8 +26,7 @@ fun main() {
     logger.info { "Starting trading-data-processing-core..." }
 
     val config = AppConfig.load()
-    logger.info { "Configuration loaded. Default signal mode: ${config.signal.mode}" }
-    logConfigOverrides(config)
+    logger.info { "Configuration loaded." }
 
     if (!config.kafka.backtestBranchEnabled) {
         logger.info { "Backtest branch DISABLED — no hist.* consumption, no backtest state store." }
@@ -73,7 +70,6 @@ fun main() {
         bootstrapServers = config.kafka.bootstrapServers,
         patterns = config.kafka.inputTopicPatterns,
         sections = mapOf(
-            "signal" to config.signalOverrides.keys,
             "ema-wave" to config.emaWaveOverrides.keys
         )
     )
@@ -123,38 +119,6 @@ fun main() {
 
     logger.info { "trading-data-processing-core is running." }
     latch.await()
-}
-
-private fun logConfigOverrides(config: AppConfig) {
-    if (config.signalOverrides.isEmpty()) {
-        logger.info { "No signal overrides configured." }
-        return
-    }
-    config.signalOverrides.forEach { (key, cfg) ->
-        val extras = buildOverrideExtras(cfg)
-        val extraStr = if (extras.isNotEmpty()) ", ${extras.joinToString(", ")}" else ""
-        logger.info {
-            "Signal override [$key]: stochK=${cfg.stochTrigger.buyKMax}/${cfg.stochTrigger.sellKMin}, " +
-                    "rsi=${cfg.momentum.buyRsiMax}/${cfg.momentum.sellRsiMin}, " +
-                    "cooldown=${cfg.stochTrigger.cooldownBars}, " +
-                    "globalCD=${cfg.stochTrigger.globalCooldownBars}$extraStr"
-        }
-    }
-}
-
-private fun buildOverrideExtras(cfg: SignalConfig): List<String> = buildList {
-    if (cfg.maxEmaGapPct > 0) add("emaGap=${cfg.maxEmaGapPct}%")
-    if (cfg.htfVeto.enabled) add(formatHtfVetoExtra(cfg.htfVeto))
-}
-
-private fun formatHtfVetoExtra(veto: HtfVetoConfig): String {
-    val sellParts = buildList {
-        if (veto.sellHtfStochKMax < 100) add("stochK≤${veto.sellHtfStochKMax}")
-        if (veto.sellHtfRsiMax < 100) add("RSI≤${veto.sellHtfRsiMax}")
-    }
-    return "htfVeto=${veto.higherInterval}" +
-            "[BUY:RSI ${veto.buyHtfRsiMin}-${veto.buyHtfRsiMax}, " +
-            "SELL:${sellParts.joinToString("/")}]"
 }
 
 private const val REALTIME_PROCESSOR_NAME = "realtime-processor"

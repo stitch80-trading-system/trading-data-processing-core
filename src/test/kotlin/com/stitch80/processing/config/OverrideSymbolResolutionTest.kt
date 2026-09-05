@@ -95,22 +95,4 @@ class OverrideSymbolResolutionTest {
             .describedAs("XYZ:GOLD:1d should inherit cooldown-bars from the '1d' interval override")
             .isEqualTo(99)
     }
-
-    @Test
-    fun `signal override for colon-bearing symbol inherits interval override`() {
-        val overlay = ConfigFactory.parseString(
-            """
-            app.signal.overrides {
-              "XYZ:GOLD:1h" { momentum.buy-rsi-max = 33.0 }
-            }
-            """.trimIndent()
-        )
-        val cfg = AppConfig.from(overlay.withFallback(ConfigFactory.load()).resolve().getConfig("app"))
-
-        val resolved = cfg.signalConfigFor("XYZ:GOLD", "1h")
-        assertThat(resolved.momentum.buyRsiMax).isEqualTo(33.0)
-        assertThat(resolved.htfVeto.enabled)
-            .describedAs("XYZ:GOLD:1h should inherit htf-veto from the '1h' interval override")
-            .isTrue()
-    }
 }

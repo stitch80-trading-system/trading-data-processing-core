@@ -11,8 +11,8 @@ private val logger = KotlinLogging.logger {}
  * Flags config override keys that can never take effect at runtime.
  *
  * Per-symbol overrides ("SYMBOL:interval") are exact-match lookups against the
- * symbol carried in each record (see `AppConfig.emaWaveConfigFor` /
- * `signalConfigFor`, which key straight into `emaWaveOverrides["$symbol:$interval"]`
+ * symbol carried in each record (see `AppConfig.emaWaveConfigFor`, which keys
+ * straight into `emaWaveOverrides["$symbol:$interval"]`
  * — no case-folding, no separator normalisation). The producers derive both the
  * symbol and the topic name from the same coin id — symbol = coin uppercased
  * ("XYZ:GOLD"), topic segment = coin lowercased with colons replaced by

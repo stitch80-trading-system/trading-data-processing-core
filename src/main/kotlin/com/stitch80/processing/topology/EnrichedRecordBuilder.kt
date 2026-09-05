@@ -1,6 +1,5 @@
 package com.stitch80.processing.topology
 
-import com.stitch80.processing.divergence.DivergenceResult
 import com.stitch80.processing.serialization.CandleInput
 import com.stitch80.processing.signal.SignalResult
 import com.stitch80.processing.state.IndicatorState
@@ -24,8 +23,6 @@ object EnrichedRecordBuilder {
     fun build(
         candle: CandleInput,
         state: IndicatorState,
-        divergence: DivergenceResult,
-        signal: SignalResult,
         emaWaveSignal: SignalResult = SignalResult()
     ): GenericRecord {
         val record = GenericData.Record(avroSchema)
@@ -44,12 +41,6 @@ object EnrichedRecordBuilder {
         record.put("numberOfTrades", candle.numberOfTrades)
 
         // Indicators (null if not yet warmed up)
-        record.put("rsi", if (state.rsiValue.isNaN()) null else state.rsiValue)
-        record.put("stochK", if (state.stochK.isNaN()) null else state.stochK)
-        record.put("stochD", if (state.stochD.isNaN()) null else state.stochD)
-        record.put("ao", if (state.aoValue.isNaN()) null else state.aoValue)
-        record.put("ema20", if (state.ema20.isNaN()) null else state.ema20)
-        record.put("ema50", if (state.ema50.isNaN()) null else state.ema50)
         record.put("atr", if (state.atrValue.isNaN()) null else state.atrValue)
 
         // EMA Wave indicators (null if not yet warmed up)
@@ -60,21 +51,7 @@ object EnrichedRecordBuilder {
         record.put("ema21", if (state.emaWave21.isNaN()) null else state.emaWave21)
         record.put("adx", if (state.adxValue.isNaN()) null else state.adxValue)
 
-        // Divergence+Momentum signals
-        record.put("signal", signal.signal)
-        record.put("signalType", signal.signalType)
-
-        // Stop-loss parameters (only populated when signal is present)
-        record.put("slStrategy", signal.slStrategy)
-        record.put("slPct", signal.slPct)
-        record.put("slPrice", signal.slPrice)
-
-        // Take-profit target levels (only populated when signal is present)
-        record.put("tp1Price", signal.tp1Price)
-        record.put("tp2Price", signal.tp2Price)
-        record.put("tp3Price", signal.tp3Price)
-
-        // EMA Wave signals (separate from Divergence+Momentum)
+        // EMA Wave signals
         record.put("ewSignal", emaWaveSignal.signal)
         record.put("ewSignalType", emaWaveSignal.signalType)
         record.put("ewSlStrategy", emaWaveSignal.slStrategy)
@@ -92,12 +69,6 @@ object EnrichedRecordBuilder {
         record.put("ewTp1Price", emaWaveSignal.tp1Price)
         record.put("ewTp2Price", emaWaveSignal.tp2Price)
         record.put("ewTp3Price", emaWaveSignal.tp3Price)
-
-        // Divergences
-        record.put("bullishDivergence", divergence.bullishDivergence)
-        record.put("bearishDivergence", divergence.bearishDivergence)
-        record.put("hiddenBullishDivergence", divergence.hiddenBullishDivergence)
-        record.put("hiddenBearishDivergence", divergence.hiddenBearishDivergence)
 
         // Processing metadata
         record.put("processingTime", System.currentTimeMillis())
