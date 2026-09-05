@@ -47,7 +47,7 @@ class CopartitionValidatorTest {
         val topics = mapOf(
             "enriched.klines" to 5,
             "signals" to 1,
-            "raw.coingecko.markets" to 2,
+            "raw.unrelated.markets" to 2,
         )
         assertThat(CopartitionValidator.findViolations(topics, patterns)).isEmpty()
     }
