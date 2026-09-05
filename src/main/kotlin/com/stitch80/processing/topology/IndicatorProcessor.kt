@@ -15,6 +15,7 @@ import com.stitch80.processing.signal.EmaWaveSignalDetector
 import com.stitch80.processing.signal.SignalDetector
 import com.stitch80.processing.signal.SignalResult
 import com.stitch80.processing.state.CandleSnapshot
+import com.stitch80.processing.state.EmaWaveSwingCandle
 import com.stitch80.processing.state.IndicatorState
 import io.micrometer.core.instrument.Counter
 import java.time.Instant
@@ -69,6 +70,7 @@ class IndicatorProcessor(
         val emaWaveConfig: EmaWaveConfig,
         val emaWaveCalc: EmaWaveCalculator,
         val emaWaveDetector: EmaWaveSignalDetector,
+        val emaWaveSwingPivotDetector: EmaWaveSwingPivotDetector,
         val adxCalc: AdxCalculator?
     )
 
@@ -100,6 +102,7 @@ class IndicatorProcessor(
                 emaWaveConfig = ewCfg,
                 emaWaveCalc = EmaWaveCalculator(ewCfg.ribbon),
                 emaWaveDetector = EmaWaveSignalDetector(ewCfg),
+                emaWaveSwingPivotDetector = EmaWaveSwingPivotDetector(ewCfg.stopLoss),
                 adxCalc = if (ewCfg.enabled && ewCfg.regimeFilter.mode == "ADX")
                     AdxCalculator(ewCfg.regimeFilter.adxPeriod) else null
             )
@@ -296,6 +299,15 @@ class IndicatorProcessor(
             if (state.rsiReboundBuffer.size > detectors.signalConfig.momentum.reboundLookback) {
                 state.rsiReboundBuffer.removeAt(0)
             }
+        }
+
+        // === EMA WAVE SWING PIVOT TRACKING (F11 fix) ===
+        // Owned by EMA Wave, independent of D+M's PivotDetector/pivotCandleBuffer below.
+        if (detectors.emaWaveConfig.enabled) {
+            detectors.emaWaveSwingPivotDetector.detect(
+                EmaWaveSwingCandle(openTime = candle.openTime, high = candle.high, low = candle.low),
+                state
+            )
         }
 
         // === PIVOT DETECTION ===
@@ -621,9 +633,17 @@ class IndicatorProcessor(
     /**
      * Computes stop-loss for an EMA Wave signal.
      *
+     * All three strategies are computed independently via [EmaWaveStopLossCalculator] on every
+     * signal bar — regardless of which one is actually configured — so a coming multi-strategy
+     * backtest can compare ATR_OFFSET vs RECENT_SWING vs RIBBON_OFFSET across the whole universe
+     * from a single engine run (see `ewSlAtrPrice`/`ewSlSwingPrice`/`ewSlRibbonPrice`).
+     * `slStrategy`/`slPct`/`slPrice` keep their original meaning — whatever the CONFIGURED
+     * strategy produced (or null when unavailable) — which is what live trading and the
+     * golden-file regression test read.
+     *
      * Strategies:
      * - ATR_OFFSET: SL = EMA(34 Low) - atrMultiplier * ATR (BUY), EMA(34 High) + atrMultiplier * ATR (SELL)
-     * - RECENT_SWING: Nearest swing low/high beyond ribbon (uses pivot candle buffer)
+     * - RECENT_SWING: nearest CONFIRMED swing low/high beyond ribbon (F11 fix — see [EmaWaveSwingPivotDetector])
      * - RIBBON_OFFSET: SL = EMA(34 Low) - ribbonOffsetMultiplier * ribbon_width (BUY), opposite for SELL
      */
     private fun computeEmaWaveStopLoss(
@@ -633,74 +653,35 @@ class IndicatorProcessor(
         config: EmaWaveConfig
     ): SignalResult {
         val slConfig = config.stopLoss
-        val atr = state.atrValue
-        val ribbonWidth = state.emaWave34High - state.emaWave34Low
+        val direction = signal.signal
 
-        val slPrice: Double = when (slConfig.strategy) {
-            "ATR_OFFSET" -> {
-                if (atr.isNaN()) return signal.copy(slStrategy = "ATR_OFFSET")
-                when (signal.signal) {
-                    "BUY" -> state.emaWave34Low - slConfig.atrMultiplier * atr
-                    "SELL" -> state.emaWave34High + slConfig.atrMultiplier * atr
-                    else -> return signal
-                }
-            }
+        val atrPrice = EmaWaveStopLossCalculator.atrOffset(direction, entryPrice, state, slConfig)
+        val swingPrice = EmaWaveStopLossCalculator.recentSwing(direction, entryPrice, state, slConfig)
+        val ribbonPrice = EmaWaveStopLossCalculator.ribbonOffset(direction, entryPrice, state, slConfig)
 
-            "RECENT_SWING" -> {
-                // Scan pivot candle buffer for nearest swing beyond ribbon
-                val pivots = state.pivotCandleBuffer
-                val lookback = slConfig.swingLookback
-                val startIdx = (pivots.size - lookback).coerceAtLeast(0)
-                val candidates = pivots.subList(startIdx, pivots.size)
-
-                when (signal.signal) {
-                    "BUY" -> {
-                        // Find lowest low below ribbon
-                        val swingLow = candidates
-                            .filter { it.low < state.emaWave34Low }
-                            .minByOrNull { it.low }
-                            ?.low
-                        swingLow ?: run {
-                            // Fallback to ATR_OFFSET if no swing found
-                            if (atr.isNaN()) return signal.copy(slStrategy = "RECENT_SWING")
-                            state.emaWave34Low - slConfig.atrMultiplier * atr
-                        }
-                    }
-
-                    "SELL" -> {
-                        val swingHigh = candidates
-                            .filter { it.high > state.emaWave34High }
-                            .maxByOrNull { it.high }
-                            ?.high
-                        swingHigh ?: run {
-                            if (atr.isNaN()) return signal.copy(slStrategy = "RECENT_SWING")
-                            state.emaWave34High + slConfig.atrMultiplier * atr
-                        }
-                    }
-
-                    else -> return signal
-                }
-            }
-
-            "RIBBON_OFFSET" -> {
-                when (signal.signal) {
-                    "BUY" -> state.emaWave34Low - slConfig.ribbonOffsetMultiplier * ribbonWidth
-                    "SELL" -> state.emaWave34High + slConfig.ribbonOffsetMultiplier * ribbonWidth
-                    else -> return signal
-                }
-            }
-
-            else -> return signal.copy(slStrategy = slConfig.strategy)
+        val configuredPrice = when (slConfig.strategy) {
+            "ATR_OFFSET" -> atrPrice
+            "RECENT_SWING" -> swingPrice
+            "RIBBON_OFFSET" -> ribbonPrice
+            else -> null
         }
-
-        val slPct = abs(entryPrice - slPrice) / entryPrice * 100.0
 
         return signal.copy(
             slStrategy = slConfig.strategy,
-            slPct = slPct,
-            slPrice = slPrice
+            slPct = emaWaveSlPct(entryPrice, configuredPrice),
+            slPrice = configuredPrice,
+            ewSlAtrPrice = atrPrice,
+            ewSlAtrPct = emaWaveSlPct(entryPrice, atrPrice),
+            ewSlSwingPrice = swingPrice,
+            ewSlSwingPct = emaWaveSlPct(entryPrice, swingPrice),
+            ewSlRibbonPrice = ribbonPrice,
+            ewSlRibbonPct = emaWaveSlPct(entryPrice, ribbonPrice)
         )
     }
+
+    /** Stop-loss distance as a percentage of entry price, or null when there is no price. */
+    private fun emaWaveSlPct(entryPrice: Double, slPrice: Double?): Double? =
+        slPrice?.let { abs(entryPrice - it) / entryPrice * 100.0 }
 
     /**
      * Manages EMA Wave position tracking and trailing stop-loss.

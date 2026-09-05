@@ -80,6 +80,15 @@ object EnrichedRecordBuilder {
         record.put("ewSlStrategy", emaWaveSignal.slStrategy)
         record.put("ewSlPct", emaWaveSignal.slPct)
         record.put("ewSlPrice", emaWaveSignal.slPrice)
+
+        // What each EMA Wave SL strategy would independently place (multi-strategy backtest prep)
+        record.put("ewSlAtrPrice", emaWaveSignal.ewSlAtrPrice)
+        record.put("ewSlAtrPct", emaWaveSignal.ewSlAtrPct)
+        record.put("ewSlSwingPrice", emaWaveSignal.ewSlSwingPrice)
+        record.put("ewSlSwingPct", emaWaveSignal.ewSlSwingPct)
+        record.put("ewSlRibbonPrice", emaWaveSignal.ewSlRibbonPrice)
+        record.put("ewSlRibbonPct", emaWaveSignal.ewSlRibbonPct)
+
         record.put("ewTp1Price", emaWaveSignal.tp1Price)
         record.put("ewTp2Price", emaWaveSignal.tp2Price)
         record.put("ewTp3Price", emaWaveSignal.tp3Price)

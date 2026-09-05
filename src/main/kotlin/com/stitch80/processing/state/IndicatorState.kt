@@ -160,6 +160,15 @@ data class IndicatorState(
     var emaWavePositionCount: Int = 0,
     var emaWaveEntryPrice: Double = Double.NaN,
 
+    // === Swing pivot tracking for the RECENT_SWING stop-loss (F11 fix) ===
+    // Owned by EMA Wave, maintained by EmaWaveSwingPivotDetector — independent of
+    // Divergence+Momentum's PivotDetector/pivotCandleBuffer above.
+    // Rolling raw-candle window, sized (2 * swingConfirmBars + 1), used only to confirm pivots.
+    var emaWaveSwingCandleWindow: MutableList<EmaWaveSwingCandle> = mutableListOf(),
+    // Confirmed swing lows/highs, oldest first, capped at a small multiple of swing-lookback.
+    var emaWaveConfirmedSwingLows: MutableList<EmaWaveSwingPivot> = mutableListOf(),
+    var emaWaveConfirmedSwingHighs: MutableList<EmaWaveSwingPivot> = mutableListOf(),
+
     // === Trailing SL state ===
     var emaWaveHighestHighSinceEntry: Double = Double.NaN,
     var emaWaveLowestLowSinceEntry: Double = Double.NaN,
@@ -192,4 +201,19 @@ data class CandleSnapshot(
     val low: Double = 0.0,
     val close: Double = 0.0,
     val rsi: Double = Double.NaN
+)
+
+/** Raw candle kept in [IndicatorState.emaWaveSwingCandleWindow] while a pivot awaits confirmation. */
+@JsonIgnoreProperties(ignoreUnknown = true)
+data class EmaWaveSwingCandle(
+    val openTime: Long = 0,
+    val high: Double = 0.0,
+    val low: Double = 0.0
+)
+
+/** A confirmed EMA Wave swing pivot (low or high), as stored in [IndicatorState.emaWaveConfirmedSwingLows] / [IndicatorState.emaWaveConfirmedSwingHighs]. */
+@JsonIgnoreProperties(ignoreUnknown = true)
+data class EmaWaveSwingPivot(
+    val openTime: Long = 0,
+    val price: Double = 0.0
 )

@@ -240,6 +240,42 @@
       "doc": "EMA Wave initial stop-loss price level"
     },
     {
+      "name": "ewSlAtrPrice",
+      "type": ["null", "double"],
+      "default": null,
+      "doc": "What the ATR_OFFSET stop-loss strategy would place, computed independently of ewSlStrategy"
+    },
+    {
+      "name": "ewSlAtrPct",
+      "type": ["null", "double"],
+      "default": null,
+      "doc": "ATR_OFFSET stop-loss distance as percentage from entry price"
+    },
+    {
+      "name": "ewSlSwingPrice",
+      "type": ["null", "double"],
+      "default": null,
+      "doc": "What the RECENT_SWING stop-loss strategy would place, computed independently of ewSlStrategy"
+    },
+    {
+      "name": "ewSlSwingPct",
+      "type": ["null", "double"],
+      "default": null,
+      "doc": "RECENT_SWING stop-loss distance as percentage from entry price"
+    },
+    {
+      "name": "ewSlRibbonPrice",
+      "type": ["null", "double"],
+      "default": null,
+      "doc": "What the RIBBON_OFFSET stop-loss strategy would place, computed independently of ewSlStrategy"
+    },
+    {
+      "name": "ewSlRibbonPct",
+      "type": ["null", "double"],
+      "default": null,
+      "doc": "RIBBON_OFFSET stop-loss distance as percentage from entry price"
+    },
+    {
       "name": "ewTp1Price",
       "type": ["null", "double"],
       "default": null,
