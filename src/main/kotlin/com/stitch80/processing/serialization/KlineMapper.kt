@@ -18,7 +18,8 @@ data class CandleInput(
     val baseVolume: String,
     val quoteVolume: String,
     val numberOfTrades: Long,
-    val isClosed: Boolean
+    val isClosed: Boolean,
+    val dataSource: String
 )
 
 /**
@@ -35,6 +36,16 @@ object KlineMapper {
             true
         }
 
+        // Realtime KlineEvent doesn't have dataSource field — absent or null both mean
+        // "unknown" (never "venue"): an unlabelled row must fail safe out of Tier A.
+        // Uses toString() rather than an `as? String` cast, like the other string fields
+        // below: real Avro deserialization hands back Utf8, not String, for a present value.
+        val dataSource = try {
+            record["dataSource"]?.toString() ?: "unknown"
+        } catch (_: Exception) {
+            "unknown"
+        }
+
         return CandleInput(
             symbol = record["symbol"].toString(),
             interval = record["interval"].toString(),
@@ -47,7 +58,8 @@ object KlineMapper {
             baseVolume = record["baseVolume"].toString(),
             quoteVolume = record["quoteVolume"].toString(),
             numberOfTrades = record["numberOfTrades"] as Long,
-            isClosed = isClosed
+            isClosed = isClosed,
+            dataSource = dataSource
         )
     }
 }

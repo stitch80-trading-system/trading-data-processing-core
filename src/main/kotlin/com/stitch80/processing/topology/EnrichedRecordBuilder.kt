@@ -39,6 +39,7 @@ object EnrichedRecordBuilder {
         record.put("baseVolume", candle.baseVolume)
         record.put("quoteVolume", candle.quoteVolume)
         record.put("numberOfTrades", candle.numberOfTrades)
+        record.put("dataSource", candle.dataSource)
 
         // Indicators (null if not yet warmed up)
         record.put("atr", if (state.atrValue.isNaN()) null else state.atrValue)

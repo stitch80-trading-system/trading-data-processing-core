@@ -60,6 +60,12 @@
       "doc": "Number of trades in this kline"
     },
     {
+      "name": "dataSource",
+      "type": ["null", "string"],
+      "default": null,
+      "doc": "Evidence tier carried through from ingestion: venue (real venue API, may gate capital), proxy (Yahoo daily proxy, may never gate capital), or unknown (unlabelled at ingestion, treated as not Tier A)"
+    },
+    {
       "name": "atr",
       "type": ["null", "double"],
       "default": null,

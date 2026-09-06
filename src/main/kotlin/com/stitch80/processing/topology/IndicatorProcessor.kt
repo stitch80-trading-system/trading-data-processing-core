@@ -194,6 +194,7 @@ class IndicatorProcessor(
                 quoteVolume = state.bufferedCandleQuoteVolume,
                 numberOfTrades = state.bufferedCandleNumberOfTrades,
                 isClosed = true,
+                dataSource = candle.dataSource,
             )
             // Process the now-closed candle through the full indicator pipeline
             processClosedCandle(closedCandle, stateKey, record, existingState = state)
