@@ -194,7 +194,10 @@ class IndicatorProcessor(
                 quoteVolume = state.bufferedCandleQuoteVolume,
                 numberOfTrades = state.bufferedCandleNumberOfTrades,
                 isClosed = true,
-                dataSource = candle.dataSource,
+                // The buffered candle's own label, NOT the incoming candle's. These are
+                // the same today only because no two producers publish the same
+                // symbol:interval, which is a naming coincidence rather than a guarantee.
+                dataSource = state.bufferedCandleDataSource,
             )
             // Process the now-closed candle through the full indicator pipeline
             processClosedCandle(closedCandle, stateKey, record, existingState = state)
@@ -210,6 +213,7 @@ class IndicatorProcessor(
         state.bufferedCandleBaseVolume = candle.baseVolume
         state.bufferedCandleQuoteVolume = candle.quoteVolume
         state.bufferedCandleNumberOfTrades = candle.numberOfTrades
+        state.bufferedCandleDataSource = candle.dataSource
 
         stateStore.put(stateKey, state)
     }

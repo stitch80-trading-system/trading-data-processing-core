@@ -116,6 +116,10 @@ data class IndicatorState(
     var bufferedCandleBaseVolume: String = "0",
     var bufferedCandleQuoteVolume: String = "0",
     var bufferedCandleNumberOfTrades: Long = 0,
+    // The buffered candle's OWN provenance label, not the label of whichever update
+    // happens to close it. Defaults to "unknown" so an unlabelled buffer can never be
+    // promoted to "venue" — see 005-add-data-source.sql for why that direction matters.
+    var bufferedCandleDataSource: String = "unknown",
 )
 
 /** Raw candle kept in [IndicatorState.emaWaveSwingCandleWindow] while a pivot awaits confirmation. */
