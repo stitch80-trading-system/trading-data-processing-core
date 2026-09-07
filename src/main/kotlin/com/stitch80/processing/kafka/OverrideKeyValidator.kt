@@ -140,9 +140,12 @@ object OverrideKeyValidator {
     /**
      * Warns for every override key in [sections] that is unmatchable against whichever source of
      * truth [resolver] selects (see [unmatchableKeys]). When [resolver] is non-null, membership is
-     * checked straight against the registry with no broker round trip at all. When it is null,
-     * lists the broker's topics matching the consumed [patterns] first, exactly as before the
-     * registry existed. Never throws; never blocks startup.
+     * checked straight against the registry with no broker round trip at all -- but the registry's
+     * global store can throw (e.g. `InvalidStateStoreException` if it is not yet restored), so
+     * that lookup is guarded per-section exactly like the AdminClient call below: log and move on,
+     * one section's failure does not stop the rest. When [resolver] is null, lists the broker's
+     * topics matching the consumed [patterns] first, exactly as before the registry existed. Never
+     * throws; never blocks startup.
      */
     fun warnOnUnmatchableKeys(
         bootstrapServers: String,
@@ -182,9 +185,14 @@ object OverrideKeyValidator {
         var flagged = 0
         for ((section, keys) in sections) {
             val warnings = if (resolver != null) {
-                unmatchableKeys(mapOf(section to keys), resolver).map { key ->
-                    "Override key '$key' matches no known (symbol, interval) in the instrument " +
-                            "registry — its tuning will never apply."
+                try {
+                    unmatchableKeys(mapOf(section to keys), resolver).map { key ->
+                        "Override key '$key' matches no known (symbol, interval) in the instrument " +
+                                "registry — its tuning will never apply."
+                    }
+                } catch (e: Exception) {
+                    logger.warn(e) { "Override key check skipped for section '$section' — registry lookup failed" }
+                    emptyList<String>()
                 }
             } else {
                 findUnmatchableKeys(keys, topics)

@@ -14,7 +14,13 @@ package com.stitch80.processing.config
 interface ConfigResolver {
     fun emaWaveConfigFor(symbol: String, interval: String): EmaWaveConfig
 
-    /** null = not in the registry. Always non-null for HoconConfigResolver. */
+    /**
+     * True if (symbol, interval) is a known, enabled member of the active universe -- a pure
+     * membership question, independent of whether an unknown pair is actually acted on. That
+     * policy decision belongs to the caller (e.g. `IndicatorProcessor` gates the candle-drop on
+     * its own `appConfig.registry.enforceMembership`, not on this return value). Always true for
+     * [HoconConfigResolver]: without a registry there is nothing to be unknown against.
+     */
     fun isKnown(symbol: String, interval: String): Boolean
 
     /** Monotonic; bumped whenever a registry record changes. Used to invalidate caches. */

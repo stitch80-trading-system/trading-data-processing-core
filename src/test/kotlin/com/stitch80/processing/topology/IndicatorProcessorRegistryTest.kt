@@ -72,12 +72,16 @@ class IndicatorProcessorRegistryTest {
 
     @Test
     fun `a candle for a symbol absent from the registry is dropped and counted`() {
-        // The counter lives on RegistryConfigResolver (it is the only thing that ever evaluates
-        // real membership; see its isKnown KDoc), not on IndicatorProcessor -- IndicatorProcessor
-        // only acts on isKnown's return value now.
+        // The counter lives on RegistryConfigResolver.isKnown (it is the only thing that ever
+        // evaluates real membership; see its KDoc) and increments unconditionally. The DROP
+        // decision, however, now belongs to IndicatorProcessor itself, gated on its own
+        // appConfig.registry.enforceMembership rather than on isKnown's return value -- so the
+        // appConfig passed to the processor (not just the resolver fixture) must have
+        // enforceMembership on for a drop to actually happen here.
         val counter = SimpleCounter()
         val resolver = registryResolverWith("BTCUSDT:1d" to "{}", unknownSymbolCounter = counter)
-        val processor = IndicatorProcessor(appConfig, configResolver = resolver)
+        val enforcingConfig = appConfig.copy(registry = appConfig.registry.copy(enforceMembership = true))
+        val processor = IndicatorProcessor(enforcingConfig, configResolver = resolver)
         val context = mockContext()
         processor.init(context)
 

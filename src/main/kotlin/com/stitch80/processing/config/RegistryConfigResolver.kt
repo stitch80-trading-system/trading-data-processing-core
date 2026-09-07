@@ -81,15 +81,23 @@ private val logger = KotlinLogging.logger {}
  */
 class RegistryConfigResolver(
     private val hocon: AppConfig,
+    /**
+     * No longer consulted by [isKnown] (see that function's KDoc) -- the drop decision moved to
+     * `IndicatorProcessor`, which reads `appConfig.registry.enforceMembership` directly rather
+     * than going through this resolver. Kept as a constructor parameter so `Main.kt`'s
+     * construction and every existing test fixture need no signature change; it is otherwise
+     * inert.
+     */
     private val enforceMembership: Boolean = false,
     private val malformedOverrideCounter: Counter? = null,
     /**
      * Counts (symbol, interval) pairs that are absent from the registry, or present but
-     * disabled -- incremented every time [isKnown] sees one, REGARDLESS of [enforceMembership].
+     * disabled -- incremented every time [isKnown] sees one, unconditionally.
      * `application.conf`'s own comment on `enforce-membership` promises unknown symbols are
      * "processed on HOCON defaults and only counted" when it is false; this is what makes that
-     * true instead of aspirational. Only the DROP decision ([isKnown]'s return value) is gated
-     * by [enforceMembership] -- the count is not.
+     * true instead of aspirational. The DROP decision is made by the caller (`IndicatorProcessor`,
+     * gated on its own `appConfig.registry.enforceMembership`), not by [isKnown]'s return value --
+     * [isKnown] answers only the membership question its name asks.
      */
     private val unknownSymbolCounter: Counter? = null
 ) : ConfigResolver {
@@ -146,17 +154,18 @@ class RegistryConfigResolver(
     }
 
     /**
-     * True if (symbol, interval) should be treated as known for processing purposes -- this
-     * RETURN VALUE is gated by [enforceMembership], exactly as before. [unknownSymbolCounter] is
-     * incremented whenever the record does not reflect a known, enabled instrument, REGARDLESS
-     * of [enforceMembership] -- see that field's own KDoc for why the count and the drop are two
-     * different things.
+     * True if (symbol, interval) is a known, enabled member of the registry -- the truthful
+     * membership answer this function's name asks, independent of [enforceMembership]. The drop
+     * decision this return value used to gate directly now belongs to the caller (see
+     * `IndicatorProcessor`, which reads its own `appConfig.registry.enforceMembership`) -- see
+     * [ConfigResolver.isKnown]'s KDoc. [unknownSymbolCounter] is incremented whenever the record
+     * does not reflect a known, enabled instrument, unconditionally.
      */
     override fun isKnown(symbol: String, interval: String): Boolean {
         val record = recordFor("$symbol:$interval", symbol, interval)
         val enabled = record?.get("enabled") as? Boolean ?: false
         if (!enabled) unknownSymbolCounter?.increment()
-        return !enforceMembership || enabled
+        return enabled
     }
 
     /** Looks up [key] and returns it only if it actually [matches] the queried (symbol, interval). */

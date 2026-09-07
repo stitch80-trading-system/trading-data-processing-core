@@ -129,16 +129,29 @@ class RegistryConfigResolverTest {
     }
 
     @Test
-    fun `an unknown symbol is counted even when enforceMembership is false`() {
-        // application.conf's own comment on enforce-membership promises unknown symbols are
-        // "processed on HOCON defaults and only counted" when it is false -- this is the count
-        // half of that promise (IndicatorProcessorRegistryTest covers the "processed" half
-        // end-to-end). Before the fix, isKnown returned true immediately without ever touching
-        // the store, so the counter never incremented in this mode.
-        val counter = SimpleMeterRegistry().counter("test-unknown-symbol-counter")
+    fun `an unknown symbol is not known when enforceMembership is false, and is still counted`() {
+        // isKnown is a pure membership question -- the DROP decision moved to
+        // IndicatorProcessor, which gates on appConfig.registry.enforceMembership directly
+        // instead of on this return value. Before this fix, isKnown's return value was itself
+        // gated by enforceMembership (`!enforceMembership || enabled`), so with the registry
+        // enabled but enforcement off -- RegistryConfig's own documented first rollout stage --
+        // isKnown reported every unknown symbol as known. That made OverrideKeyValidator
+        // vacuous exactly when an operator would most want its warning, right before flipping
+        // enforcement on.
+        val counter = SimpleMeterRegistry().counter("test-unknown-symbol-counter-off")
         val resolver = registryResolverWith(enforceMembership = false, unknownSymbolCounter = counter)
-        assertTrue(resolver.isKnown("DOGEUSDT", "1d")) // processed: not dropped
-        assertEquals(1.0, counter.count())              // but still counted
+        assertFalse(resolver.isKnown("DOGEUSDT", "1d")) // truthful: not known, regardless of enforcement
+        assertEquals(1.0, counter.count())               // still counted
+    }
+
+    @Test
+    fun `an unknown symbol is not known when enforceMembership is true, and is still counted`() {
+        // Same claim as the false-enforcement test above, with the flag flipped -- isKnown's
+        // answer (and the counter) must not depend on enforceMembership either way.
+        val counter = SimpleMeterRegistry().counter("test-unknown-symbol-counter-on")
+        val resolver = registryResolverWith(enforceMembership = true, unknownSymbolCounter = counter)
+        assertFalse(resolver.isKnown("DOGEUSDT", "1d"))
+        assertEquals(1.0, counter.count())
     }
 
     // ── Test fixture ─────────────────────────────────────────────────────────────────────

@@ -198,13 +198,17 @@ class IndicatorProcessor(
 
         // === REGISTRY MEMBERSHIP (Phase 4) ===
         // Checked here, before either path below, so an unregistered symbol never even enters
-        // the buffered-candle state store. HoconConfigResolver.isKnown is always true, so this
-        // is a no-op with the registry disabled. With the registry enabled but membership not
-        // enforced, RegistryConfigResolver.isKnown still returns true here (no drop -- every
-        // candle is processed exactly as before Phase 4) but has ALREADY counted an unknown
-        // symbol internally if there was one; counting is unconditional there, only the drop
-        // below is conditional -- see RegistryConfigResolver.isKnown's own KDoc.
-        if (!configResolver.isKnown(candle.symbol, candle.interval)) {
+        // the buffered-candle state store. isKnown() is called UNCONDITIONALLY -- not only when
+        // enforcement is on -- because RegistryConfigResolver.isKnown counts every unknown
+        // (symbol, interval) it sees regardless of enforcement (see its own KDoc); short-
+        // circuiting this call behind `appConfig.registry.enforceMembership &&` would silently
+        // stop the count too, not just the drop. The DROP decision belongs HERE, not inside
+        // isKnown -- isKnown is a pure membership answer (see ConfigResolver.isKnown's KDoc);
+        // this processor already holds appConfig, so no new plumbing is needed to gate on it
+        // directly. HoconConfigResolver.isKnown is always true and touches no counter, so this
+        // whole check is a no-op with the registry disabled.
+        val isKnownMember = configResolver.isKnown(candle.symbol, candle.interval)
+        if (appConfig.registry.enforceMembership && !isKnownMember) {
             logger.debug { "Dropping candle for unregistered $stateKey (registry membership enforced)" }
             return
         }
