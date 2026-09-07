@@ -1,7 +1,9 @@
 package com.stitch80.processing.topology
 
 import com.stitch80.processing.config.AppConfig
+import com.stitch80.processing.config.ConfigResolver
 import com.stitch80.processing.config.EmaWaveConfig
+import com.stitch80.processing.config.HoconConfigResolver
 import com.stitch80.processing.indicator.*
 import com.stitch80.processing.serialization.CandleInput
 import com.stitch80.processing.serialization.KlineMapper
@@ -36,7 +38,16 @@ class IndicatorProcessor(
     private val signalsSinkName: String? = SIGNALS_SINK_NAME,
     private val maxSignalAgeMs: Long = Long.MAX_VALUE,
     private val resetOnWarmup: Boolean = false,
-    private val htfStateMissingCounter: Counter? = null
+    private val htfStateMissingCounter: Counter? = null,
+    /**
+     * Where EMA Wave config comes from. Defaulted to the pre-Phase-4 [HoconConfigResolver] over
+     * this SAME [appConfig] -- which still supplies [atrCalc] and [appConfig.indicators]
+     * regardless of which resolver is active -- so every existing caller (including the golden-
+     * file test) constructs this processor and exercises the identical resolution path.
+     */
+    private val configResolver: ConfigResolver = HoconConfigResolver(appConfig),
+    /** Counts candles dropped because [configResolver] does not recognize their (symbol, interval). */
+    private val unknownSymbolCounter: Counter? = null
 ) : Processor<String, GenericRecord, String, GenericRecord> {
 
     private lateinit var context: ProcessorContext<String, GenericRecord>
@@ -47,9 +58,10 @@ class IndicatorProcessor(
 
     /**
      * Per-interval signal detectors. Each interval may have its own EmaWaveConfig
-     * (via HOCON overrides), so we lazily create detector instances per interval.
+     * (via HOCON or registry overrides), so we lazily create detector instances per interval.
+     * Internal (not private) so [detectorsForTest] can expose it to tests in this module.
      */
-    private data class IntervalDetectors(
+    internal data class IntervalDetectors(
         val emaWaveConfig: EmaWaveConfig,
         val emaWaveCalc: EmaWaveCalculator,
         val emaWaveDetector: EmaWaveSignalDetector,
@@ -58,6 +70,15 @@ class IndicatorProcessor(
     )
 
     private val detectorsByKey = mutableMapOf<String, IntervalDetectors>()
+
+    /**
+     * The [configResolver] generation [detectorsByKey] was last built against. `computeIfAbsent`
+     * alone would never notice a registry record changing an ALREADY-cached (symbol, interval)
+     * -- this is what "hot reload without a restart" actually has to overcome. -1L is never a
+     * real generation (both resolvers start theirs at 0L), so the first bar always sees a
+     * mismatch and "clears" -- harmlessly, since the map is still empty at that point.
+     */
+    private var detectorsGeneration = -1L
 
     /**
      * Tracks keys where warmup candles should be skipped (real-time mode only).
@@ -73,9 +94,19 @@ class IndicatorProcessor(
      */
     private val warnedHtfKeys = mutableSetOf<String>()
 
-    private fun detectorsFor(symbol: String, interval: String): IntervalDetectors =
-        detectorsByKey.computeIfAbsent("$symbol:$interval") {
-            val ewCfg = appConfig.emaWaveConfigFor(symbol, interval)
+    private fun detectorsFor(symbol: String, interval: String): IntervalDetectors {
+        val currentGeneration = configResolver.generation()
+        if (currentGeneration != detectorsGeneration) {
+            // A registry record changed since these were built -- discard every cached bundle
+            // (not just this key's) so the next lookup for any key rebuilds against current
+            // config. Must NOT run when the generation is unchanged: rebuilding every bar would
+            // discard warm indicator state, a correctness bug that looks like a performance one.
+            detectorsByKey.clear()
+            detectorsGeneration = currentGeneration
+        }
+
+        return detectorsByKey.computeIfAbsent("$symbol:$interval") {
+            val ewCfg = configResolver.emaWaveConfigFor(symbol, interval)
             IntervalDetectors(
                 emaWaveConfig = ewCfg,
                 emaWaveCalc = EmaWaveCalculator(ewCfg.ribbon),
@@ -85,6 +116,11 @@ class IndicatorProcessor(
                     AdxCalculator(ewCfg.regimeFilter.adxPeriod) else null
             )
         }
+    }
+
+    /** Test-only window into the memoised detector cache -- see [IntervalDetectors]. */
+    internal fun detectorsForTest(symbol: String, interval: String): IntervalDetectors =
+        detectorsFor(symbol, interval)
 
     companion object {
         const val STATE_STORE_NAME = "indicator-state"
@@ -161,6 +197,17 @@ class IndicatorProcessor(
         }
 
         val stateKey = "${candle.symbol}:${candle.interval}"
+
+        // === REGISTRY MEMBERSHIP (Phase 4) ===
+        // Checked here, before either path below, so an unregistered symbol never even enters
+        // the buffered-candle state store. HoconConfigResolver.isKnown is always true, so this
+        // is a no-op with the registry disabled or membership not enforced -- every candle is
+        // processed exactly as before Phase 4.
+        if (!configResolver.isKnown(candle.symbol, candle.interval)) {
+            unknownSymbolCounter?.increment()
+            logger.debug { "Dropping candle for unregistered $stateKey (registry membership enforced)" }
+            return
+        }
 
         if (candle.isClosed) {
             // Direct path: Binance closed candles, historical data, backtest warmup

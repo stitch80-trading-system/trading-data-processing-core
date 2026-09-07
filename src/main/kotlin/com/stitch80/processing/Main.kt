@@ -1,14 +1,19 @@
 package com.stitch80.processing
 
 import com.stitch80.processing.config.AppConfig
+import com.stitch80.processing.config.ConfigResolver
+import com.stitch80.processing.config.HoconConfigResolver
+import com.stitch80.processing.config.RegistryConfigResolver
 import com.stitch80.processing.health.HealthServer
 import com.stitch80.processing.kafka.CopartitionValidator
 import com.stitch80.processing.kafka.OverrideKeyValidator
+import com.stitch80.processing.kafka.RegistryStoreProcessor
 import com.stitch80.processing.kafka.TopicManager
 import com.stitch80.processing.metrics.MetricsServer
 import com.stitch80.processing.serialization.CandleTimestampExtractor
 import com.stitch80.processing.state.IndicatorStateSerde
 import com.stitch80.processing.topology.IndicatorProcessor
+import io.confluent.kafka.streams.serdes.avro.GenericAvroSerde
 import mu.KotlinLogging
 import org.apache.kafka.common.serialization.Serdes
 import org.apache.kafka.streams.KafkaStreams
@@ -138,8 +143,12 @@ private const val BACKTEST_PROCESSOR_NAME = "backtest-processor"
  *   backtest-source → backtest-processor (indicator-state-backtest)
  *     → enriched-backtest-sink (enriched.klines.backtest)
  *     [no signals — backtest data never generates live trading signals]
+ *
+ * Internal (not private) rather than `main()`-only so [com.stitch80.processing.topology.RegistryTopologyTest]
+ * can build a real topology with [org.apache.kafka.streams.TopologyTestDriver] -- testing this
+ * through `main()` would need a live broker.
  */
-private fun buildTopology(config: AppConfig, metricsServer: MetricsServer? = null): Topology {
+internal fun buildTopology(config: AppConfig, metricsServer: MetricsServer? = null): Topology {
     val topology = Topology()
 
     val timestampExtractor = CandleTimestampExtractor()
@@ -151,6 +160,38 @@ private fun buildTopology(config: AppConfig, metricsServer: MetricsServer? = nul
     // The changelog doesn't need event-time semantics — LogAppendTime avoids validation
     // issues while preserving correct compaction behavior.
     val changelogConfig = mapOf("message.timestamp.type" to "LogAppendTime")
+
+    // ══════════════════════════════════════════════
+    // INSTRUMENT REGISTRY (Phase 4) — optional global store
+    // ══════════════════════════════════════════════
+    // Off by default: with the registry disabled the topology gets no global store at all, and
+    // configResolver is the same HoconConfigResolver every IndicatorProcessor defaulted to
+    // before this seam existed. One resolver instance is shared by every IndicatorProcessor
+    // (realtime and backtest) AND RegistryStoreProcessor below via closure capture, so every
+    // task sees the same registry state and generation counter.
+    val configResolver: ConfigResolver = if (config.registry.enabled) {
+        val registryConfigResolver = RegistryConfigResolver(
+            hocon = config,
+            enforceMembership = config.registry.enforceMembership
+        )
+        val serdeConfig = mapOf("schema.registry.url" to config.kafka.schemaRegistryUrl)
+        topology.addGlobalStore(
+            Stores.keyValueStoreBuilder(
+                Stores.persistentKeyValueStore(RegistryStoreProcessor.STORE_NAME),
+                Serdes.String(),
+                GenericAvroSerde().apply { configure(serdeConfig, false) }
+            ).withLoggingDisabled(), // the compacted source topic IS the changelog for a global store
+            "registry-source",
+            Serdes.String().deserializer(),
+            GenericAvroSerde().apply { configure(serdeConfig, false) }.deserializer(),
+            config.registry.topic,
+            "registry-processor",
+            ProcessorSupplier { RegistryStoreProcessor(RegistryStoreProcessor.STORE_NAME, registryConfigResolver) }
+        )
+        registryConfigResolver
+    } else {
+        HoconConfigResolver(config)
+    }
 
     // ══════════════════════════════════════════════
     // REAL-TIME BRANCH
@@ -180,7 +221,8 @@ private fun buildTopology(config: AppConfig, metricsServer: MetricsServer? = nul
                 enrichedSinkName = IndicatorProcessor.ENRICHED_SINK_NAME,
                 signalsSinkName = IndicatorProcessor.SIGNALS_SINK_NAME,
                 maxSignalAgeMs = config.kafka.maxSignalAgeMs,
-                htfStateMissingCounter = metricsServer?.htfVetoMissingState
+                htfStateMissingCounter = metricsServer?.htfVetoMissingState,
+                configResolver = configResolver
             )
         },
         "realtime-source"
@@ -240,7 +282,8 @@ private fun buildTopology(config: AppConfig, metricsServer: MetricsServer? = nul
                 signalsSinkName = null,  // no signals from backtest
                 maxSignalAgeMs = Long.MAX_VALUE,
                 resetOnWarmup = true,    // backtest: reset state on warmup replay for idempotent rebuilds
-                htfStateMissingCounter = metricsServer?.htfVetoMissingState
+                htfStateMissingCounter = metricsServer?.htfVetoMissingState,
+                configResolver = configResolver
             )
         },
         "backtest-source"

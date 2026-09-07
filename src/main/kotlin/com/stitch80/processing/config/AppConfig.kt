@@ -8,14 +8,25 @@ data class AppConfig(
     val indicators: IndicatorConfig,
     val emaWave: EmaWaveConfig,
     val emaWaveOverrides: Map<String, EmaWaveConfig>,
+    /**
+     * Raw `ema-wave` HOCON section, kept alongside the already-parsed [emaWave]/[emaWaveOverrides]
+     * so [hoconFallbackFor] can be computed for an arbitrary interval later -- specifically by
+     * `RegistryConfigResolver`, which needs the SAME fallback HOCON overrides use for a
+     * (symbol, interval) that may not have a HOCON override entry at all.
+     */
+    val emaWaveSection: Config,
     val health: HealthConfig,
-    val metrics: MetricsConfig
+    val metrics: MetricsConfig,
+    val registry: RegistryConfig
 ) {
     /** 3-level override chain for EMA Wave: symbol:interval → interval → default. */
     fun emaWaveConfigFor(symbol: String, interval: String): EmaWaveConfig =
         emaWaveOverrides["$symbol:$interval"]
             ?: emaWaveOverrides[interval]
             ?: emaWave
+
+    /** Instance-level convenience wrapper — see the companion overload for the actual logic. */
+    fun hoconFallbackFor(interval: String): Config = hoconFallbackFor(emaWaveSection, interval)
 
     companion object {
         fun load(): AppConfig = from(ConfigFactory.load().getConfig("app"))
@@ -30,8 +41,10 @@ data class AppConfig(
                 indicators = IndicatorConfig.from(config.getConfig("indicators")),
                 emaWave = defaultEmaWave,
                 emaWaveOverrides = parseEmaWaveOverrides(emaWaveSection),
+                emaWaveSection = emaWaveSection,
                 health = HealthConfig.from(config.getConfig("health")),
-                metrics = MetricsConfig.from(config.getConfig("metrics"))
+                metrics = MetricsConfig.from(config.getConfig("metrics")),
+                registry = RegistryConfig.from(config.getConfig("registry"))
             )
         }
 
@@ -43,27 +56,47 @@ data class AppConfig(
             if (!emaWaveConfig.hasPath("overrides")) return emptyMap()
 
             val overridesConfig = emaWaveConfig.getConfig("overrides")
-            val defaultFallback = emaWaveConfig.withoutPath("overrides")
             val allKeys: Set<String> = overridesConfig.root().keys.toSet()
 
-            // First pass: resolve plain interval overrides
-            val intervalOverrides = allKeys.filter { ":" !in it }.associateWith { interval ->
-                val merged = overridesConfig.getConfig("\"$interval\"")
-                    .withFallback(defaultFallback)
-                merged
-            }
-
-            // Second pass: resolve all keys (plain + composite)
             return allKeys.associateWith { key ->
                 val rawOverride = overridesConfig.getConfig("\"$key\"")
-                val merged = if (":" in key) {
-                    val interval = key.substringAfterLast(":")
-                    val intervalFallback = intervalOverrides[interval] ?: defaultFallback
-                    rawOverride.withFallback(intervalFallback)
+                // Plain interval keys ("1d") fall back straight to the defaults; composite
+                // keys ("XYZ:GOLD:1d") fall back to whatever the LAST-colon interval resolves
+                // to via hoconFallbackFor -- exactly the interval-override-or-default choice
+                // that function makes, kept here as a single call so it is never duplicated.
+                val fallback = if (":" in key) {
+                    hoconFallbackFor(emaWaveConfig, key.substringAfterLast(":"))
                 } else {
-                    rawOverride.withFallback(defaultFallback)
+                    emaWaveConfig.withoutPath("overrides")
                 }
-                EmaWaveConfig.from(merged)
+                EmaWaveConfig.from(rawOverride.withFallback(fallback))
+            }
+        }
+
+        /**
+         * The HOCON fallback for [interval] in the 3-level EMA Wave merge chain
+         * (symbol:interval → interval → default): the interval-level override under
+         * `ema-wave.overrides` merged over the plain `ema-wave` defaults if one exists, else the
+         * defaults alone.
+         *
+         * Shared by [parseEmaWaveOverrides] (HOCON overrides) and `RegistryConfigResolver`
+         * (registry overrides) so the fallback-selection rule is written in exactly ONE place.
+         * The same rule written twice is this project's most expensive recurring defect -- see
+         * RegistryConfigResolver.kt's KDoc. Do not reimplement this elsewhere.
+         */
+        fun hoconFallbackFor(emaWaveConfig: Config, interval: String): Config {
+            val defaultFallback = if (emaWaveConfig.hasPath("overrides")) {
+                emaWaveConfig.withoutPath("overrides")
+            } else {
+                emaWaveConfig
+            }
+            if (!emaWaveConfig.hasPath("overrides")) return defaultFallback
+
+            val overridesConfig = emaWaveConfig.getConfig("overrides")
+            return if (overridesConfig.hasPath("\"$interval\"")) {
+                overridesConfig.getConfig("\"$interval\"").withFallback(defaultFallback)
+            } else {
+                defaultFallback
             }
         }
     }
@@ -172,6 +205,23 @@ data class MetricsConfig(val enabled: Boolean, val port: Int) {
         fun from(config: Config) = MetricsConfig(
             enabled = config.getBoolean("enabled"),
             port = config.getInt("port")
+        )
+    }
+}
+
+/**
+ * The `config.instruments` instrument registry (Phase 4). Both flags default false: with
+ * [enabled] off the engine resolves config from HOCON alone (pre-Phase-4 behaviour, no global
+ * store at all in the topology); with it on but [enforceMembership] off, every candle is still
+ * processed (on HOCON defaults for anything absent from the registry) -- membership is only
+ * enforced, dropping unregistered candles, once [enforceMembership] is also true.
+ */
+data class RegistryConfig(val enabled: Boolean, val topic: String, val enforceMembership: Boolean) {
+    companion object {
+        fun from(config: Config) = RegistryConfig(
+            enabled = config.getBoolean("enabled"),
+            topic = config.getString("topic"),
+            enforceMembership = config.getBoolean("enforce-membership")
         )
     }
 }
