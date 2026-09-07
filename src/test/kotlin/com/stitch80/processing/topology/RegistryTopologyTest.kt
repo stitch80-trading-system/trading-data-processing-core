@@ -48,11 +48,17 @@ class RegistryTopologyTest {
         TopologyTestDriver(buildTopology(config), streamsProps(config)).use { driver ->
             val avroSerializer = avroSerde(config).serializer()
 
+            // BTCUSDT:1d carries NO HOCON override at all (regime-filter.mode defaults to NONE).
+            // The previous version of this test used XYZ:GOLD:1d, which application.conf ALREADY
+            // sets to ADX via its own HOCON symbol override -- so the assertion below would pass
+            // identically whether or not the registry record was consulted at all. BTCUSDT
+            // guarantees any ADX output can only be explained by the registry override actually
+            // reaching config resolution.
             driver.createInputTopic(config.registry.topic, Serdes.String().serializer(), avroSerializer)
                 .pipeInput(
-                    "XYZ:GOLD:1d",
+                    "BTCUSDT:1d",
                     instrumentConfigRecord(
-                        storageSymbol = "XYZ:GOLD",
+                        storageSymbol = "BTCUSDT",
                         interval = "1d",
                         overridesJson = """{"regime_filter":{"mode":"ADX"}}"""
                     )
@@ -61,7 +67,7 @@ class RegistryTopologyTest {
             val candleTopic = driver.createInputTopic(CANDLE_TOPIC, Serdes.String().serializer(), avroSerializer)
             var openTime = BASE_OPEN_TIME
             repeat(BAR_COUNT) { i ->
-                candleTopic.pipeInput("XYZ:GOLD", candleRecord("XYZ:GOLD", "1d", openTime, i))
+                candleTopic.pipeInput("BTCUSDT", candleRecord("BTCUSDT", "1d", openTime, i))
                 openTime += BAR_DURATION_MS
             }
 
@@ -74,8 +80,9 @@ class RegistryTopologyTest {
                 .describedAs(
                     "ADX must have been computed on at least one bar -- AdxCalculator is only " +
                         "constructed when regime-filter.mode=ADX (IndicatorProcessor.detectorsFor), " +
-                        "so a non-null adx column proves the registry override published above " +
-                        "actually reached config resolution before these candles were processed"
+                        "and BTCUSDT:1d has no HOCON override at all, so a non-null adx column can " +
+                        "only be explained by the registry override published above actually " +
+                        "reaching config resolution before these candles were processed"
                 )
                 .isTrue()
         }

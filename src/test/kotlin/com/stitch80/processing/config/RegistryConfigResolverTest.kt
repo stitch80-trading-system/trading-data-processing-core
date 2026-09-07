@@ -1,5 +1,7 @@
 package com.stitch80.processing.config
 
+import io.micrometer.core.instrument.Counter
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry
 import org.apache.avro.Schema
 import org.apache.avro.SchemaBuilder
 import org.apache.avro.generic.GenericData
@@ -37,21 +39,36 @@ class RegistryConfigResolverTest {
     }
 
     @Test
-    fun `registry overrides layer over hocon defaults, not replace them`() {
-        // The registry sends only {"regime_filter":{"mode":"ADX"}}. Every other field --
-        // ribbon periods, stop-loss, cooldown -- must still come from application.conf.
-        val resolver = registryResolverWith("XYZ:GOLD:1d" to """{"regime_filter":{"mode":"ADX"}}""")
+    fun `registry overrides layer over the full hocon chain, not just the interval layer`() {
+        // XYZ:GOLD:1d's only HOCON override is regime-filter.mode=ADX, set at the SYMBOL level --
+        // application.conf has no bare "1d" interval-level override at all. The registry override
+        // below touches a DIFFERENT field (cooldown), so the two layers are observably distinct:
+        // if the merge fell back to interval-or-default instead of the full
+        // symbol:interval-or-interval-or-default chain, XYZ:GOLD's own ADX tuning would silently
+        // vanish even though the registry never touched regime-filter at all. A fixture where the
+        // registry sets the SAME field to the SAME value as the HOCON symbol override (the
+        // previous version of this test) cannot tell "layered over the full chain" apart from
+        // "layered over just the interval layer" apart from "registry ignored entirely" -- all
+        // three produce ADX. This is the fixture shape that let the Critical through review.
+        val resolver = registryResolverWith("XYZ:GOLD:1d" to """{"cooldown":{"cooldown_bars":5}}""")
         val cfg = resolver.emaWaveConfigFor("XYZ:GOLD", "1d")
-        assertEquals("ADX", cfg.regimeFilter.mode)
+        assertEquals("ADX", cfg.regimeFilter.mode)                // from XYZ:GOLD's own HOCON override
+        assertEquals(5, cfg.cooldown.cooldownBars)                // from the registry, layered on top
         assertEquals(appConfig.emaWave.ribbon, cfg.ribbon)        // untouched
         assertEquals(appConfig.emaWave.stopLoss, cfg.stopLoss)    // untouched
-        assertEquals(appConfig.emaWave.cooldown, cfg.cooldown)    // untouched
     }
 
     @Test
-    fun `an empty override object yields exactly the hocon default`() {
-        val resolver = registryResolverWith("BTCUSDT:1d" to "{}")
-        assertEquals(appConfig.emaWave, resolver.emaWaveConfigFor("BTCUSDT", "1d"))
+    fun `an empty override object yields exactly the hocon result for that symbol`() {
+        // BTCUSDT:1d (the previous version of this test) has no HOCON symbol override, so "fell
+        // back to the right chain" and "fell back to bare defaults" look identical for it -- this
+        // is exactly the fixture coincidence that let the Critical through review. XYZ:GOLD:1d
+        // DOES have one (regime-filter.mode=ADX): an empty registry override ("{}", the common
+        // case -- 216 of 222 real registry records carry it) must still resolve to THAT, not to
+        // bare defaults. Before the fix this returned "NONE".
+        val resolver = registryResolverWith("XYZ:GOLD:1d" to "{}")
+        assertEquals(appConfig.emaWaveConfigFor("XYZ:GOLD", "1d"), resolver.emaWaveConfigFor("XYZ:GOLD", "1d"))
+        assertEquals("ADX", resolver.emaWaveConfigFor("XYZ:GOLD", "1d").regimeFilter.mode)
     }
 
     @Test
@@ -95,6 +112,35 @@ class RegistryConfigResolverTest {
         assertEquals(appConfig.emaWave, resolver.emaWaveConfigFor("BTCUSDT", "1d"))
     }
 
+    @Test
+    fun `a well-formed but wrong-typed override leaves the instrument on hocon defaults and does not throw`() {
+        // Valid JSON, invalid semantically: strategyOverrides is a free-form jsonb column with no
+        // schema validation before it reaches here. This parses fine (unlike the test above) but
+        // throws ConfigException.WrongType out of EmaWaveConfig.from's getInt call -- OUTSIDE
+        // parseOverrides' own try/catch, which only guards the parse step. One row of this shape
+        // must not kill the stream thread for every other symbol either.
+        val counter = SimpleMeterRegistry().counter("test-malformed-override-counter")
+        val resolver = registryResolverWith(
+            "BTCUSDT:1d" to """{"cooldown":{"cooldown_bars":"many"}}""",
+            malformedOverrideCounter = counter
+        )
+        assertEquals(appConfig.emaWave, resolver.emaWaveConfigFor("BTCUSDT", "1d"))
+        assertEquals(1.0, counter.count())
+    }
+
+    @Test
+    fun `an unknown symbol is counted even when enforceMembership is false`() {
+        // application.conf's own comment on enforce-membership promises unknown symbols are
+        // "processed on HOCON defaults and only counted" when it is false -- this is the count
+        // half of that promise (IndicatorProcessorRegistryTest covers the "processed" half
+        // end-to-end). Before the fix, isKnown returned true immediately without ever touching
+        // the store, so the counter never incremented in this mode.
+        val counter = SimpleMeterRegistry().counter("test-unknown-symbol-counter")
+        val resolver = registryResolverWith(enforceMembership = false, unknownSymbolCounter = counter)
+        assertTrue(resolver.isKnown("DOGEUSDT", "1d")) // processed: not dropped
+        assertEquals(1.0, counter.count())              // but still counted
+    }
+
     // ── Test fixture ─────────────────────────────────────────────────────────────────────
     //
     // Builds a RegistryConfigResolver with enforceMembership=true (so isKnown actually checks
@@ -107,7 +153,10 @@ class RegistryConfigResolverTest {
 
     private fun registryResolverWith(
         vararg overrides: Pair<String, String>,
-        disabled: Set<String> = emptySet()
+        disabled: Set<String> = emptySet(),
+        enforceMembership: Boolean = true,
+        malformedOverrideCounter: Counter? = null,
+        unknownSymbolCounter: Counter? = null
     ): RegistryConfigResolver {
         val allKeys = overrides.map { it.first }.toSet() + disabled
         val records = allKeys.associateWith { combinedKey ->
@@ -119,7 +168,12 @@ class RegistryConfigResolverTest {
                 enabled = combinedKey !in disabled
             )
         }
-        val resolver = RegistryConfigResolver(hocon = appConfig, enforceMembership = true)
+        val resolver = RegistryConfigResolver(
+            hocon = appConfig,
+            enforceMembership = enforceMembership,
+            malformedOverrideCounter = malformedOverrideCounter,
+            unknownSymbolCounter = unknownSymbolCounter
+        )
         resolver.attachStore(FakeRegistryStore(records))
         return resolver
     }

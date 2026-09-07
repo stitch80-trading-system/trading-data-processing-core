@@ -172,7 +172,9 @@ internal fun buildTopology(config: AppConfig, metricsServer: MetricsServer? = nu
     val configResolver: ConfigResolver = if (config.registry.enabled) {
         val registryConfigResolver = RegistryConfigResolver(
             hocon = config,
-            enforceMembership = config.registry.enforceMembership
+            enforceMembership = config.registry.enforceMembership,
+            malformedOverrideCounter = metricsServer?.malformedOverrideCounter,
+            unknownSymbolCounter = metricsServer?.unknownSymbolCounter
         )
         val serdeConfig = mapOf("schema.registry.url" to config.kafka.schemaRegistryUrl)
         topology.addGlobalStore(

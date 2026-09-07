@@ -72,9 +72,12 @@ class IndicatorProcessorRegistryTest {
 
     @Test
     fun `a candle for a symbol absent from the registry is dropped and counted`() {
-        val resolver = registryResolverWith("BTCUSDT:1d" to "{}")
+        // The counter lives on RegistryConfigResolver (it is the only thing that ever evaluates
+        // real membership; see its isKnown KDoc), not on IndicatorProcessor -- IndicatorProcessor
+        // only acts on isKnown's return value now.
         val counter = SimpleCounter()
-        val processor = IndicatorProcessor(appConfig, configResolver = resolver, unknownSymbolCounter = counter)
+        val resolver = registryResolverWith("BTCUSDT:1d" to "{}", unknownSymbolCounter = counter)
+        val processor = IndicatorProcessor(appConfig, configResolver = resolver)
         val context = mockContext()
         processor.init(context)
 
@@ -82,6 +85,28 @@ class IndicatorProcessorRegistryTest {
 
         assertEquals(0, context.forwarded().size)
         assertEquals(1.0, counter.value())
+    }
+
+    @Test
+    fun `with enforceMembership false an unknown symbol is processed but still counted`() {
+        // application.conf's own comment on enforce-membership promises unknown symbols are
+        // "processed on HOCON defaults and only counted" when it is false. This is the end-to-end
+        // proof (RegistryConfigResolverTest covers isKnown()/the counter in isolation): the candle
+        // is still forwarded, but the resolver counted the unknown symbol along the way.
+        val counter = SimpleCounter()
+        val resolver = registryResolverWith(
+            "BTCUSDT:1d" to "{}",
+            enforceMembership = false,
+            unknownSymbolCounter = counter
+        )
+        val processor = IndicatorProcessor(appConfig, configResolver = resolver)
+        val context = mockContext()
+        processor.init(context)
+
+        processor.process(Record(SYMBOL, candle("DOGEUSDT", "1d"), 0L))
+
+        assertEquals(1, context.forwarded().size) // processed, not dropped
+        assertEquals(1.0, counter.value())          // but still counted
     }
 
     @Test
@@ -99,7 +124,11 @@ class IndicatorProcessorRegistryTest {
 
     // ── Fixtures ─────────────────────────────────────────────────────────────────────────
 
-    private fun registryResolverWith(vararg overrides: Pair<String, String>): RegistryConfigResolver {
+    private fun registryResolverWith(
+        vararg overrides: Pair<String, String>,
+        enforceMembership: Boolean = true,
+        unknownSymbolCounter: Counter? = null
+    ): RegistryConfigResolver {
         val records = overrides.associate { (combinedKey, overridesJson) ->
             combinedKey to instrumentConfigRecord(
                 storageSymbol = combinedKey.substringBeforeLast(":"),
@@ -107,7 +136,11 @@ class IndicatorProcessorRegistryTest {
                 overridesJson = overridesJson
             )
         }.toMutableMap()
-        val resolver = RegistryConfigResolver(hocon = appConfig, enforceMembership = true)
+        val resolver = RegistryConfigResolver(
+            hocon = appConfig,
+            enforceMembership = enforceMembership,
+            unknownSymbolCounter = unknownSymbolCounter
+        )
         resolver.attachStore(FakeRegistryStore(records))
         return resolver
     }

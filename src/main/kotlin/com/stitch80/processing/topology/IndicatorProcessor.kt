@@ -45,9 +45,7 @@ class IndicatorProcessor(
      * regardless of which resolver is active -- so every existing caller (including the golden-
      * file test) constructs this processor and exercises the identical resolution path.
      */
-    private val configResolver: ConfigResolver = HoconConfigResolver(appConfig),
-    /** Counts candles dropped because [configResolver] does not recognize their (symbol, interval). */
-    private val unknownSymbolCounter: Counter? = null
+    private val configResolver: ConfigResolver = HoconConfigResolver(appConfig)
 ) : Processor<String, GenericRecord, String, GenericRecord> {
 
     private lateinit var context: ProcessorContext<String, GenericRecord>
@@ -201,10 +199,12 @@ class IndicatorProcessor(
         // === REGISTRY MEMBERSHIP (Phase 4) ===
         // Checked here, before either path below, so an unregistered symbol never even enters
         // the buffered-candle state store. HoconConfigResolver.isKnown is always true, so this
-        // is a no-op with the registry disabled or membership not enforced -- every candle is
-        // processed exactly as before Phase 4.
+        // is a no-op with the registry disabled. With the registry enabled but membership not
+        // enforced, RegistryConfigResolver.isKnown still returns true here (no drop -- every
+        // candle is processed exactly as before Phase 4) but has ALREADY counted an unknown
+        // symbol internally if there was one; counting is unconditional there, only the drop
+        // below is conditional -- see RegistryConfigResolver.isKnown's own KDoc.
         if (!configResolver.isKnown(candle.symbol, candle.interval)) {
-            unknownSymbolCounter?.increment()
             logger.debug { "Dropping candle for unregistered $stateKey (registry membership enforced)" }
             return
         }

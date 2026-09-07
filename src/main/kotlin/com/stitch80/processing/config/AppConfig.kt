@@ -10,8 +10,9 @@ data class AppConfig(
     val emaWaveOverrides: Map<String, EmaWaveConfig>,
     /**
      * Raw `ema-wave` HOCON section, kept alongside the already-parsed [emaWave]/[emaWaveOverrides]
-     * so [hoconFallbackFor] can be computed for an arbitrary interval later -- specifically by
-     * `RegistryConfigResolver`, which needs the SAME fallback HOCON overrides use for a
+     * so [hoconFallbackFor] can be computed for an arbitrary (symbol, interval) later --
+     * specifically by `RegistryConfigResolver`, which needs the SAME three-level fallback chain
+     * (symbol:interval → interval → default) [emaWaveConfigFor] uses for HOCON overrides, for a
      * (symbol, interval) that may not have a HOCON override entry at all.
      */
     val emaWaveSection: Config,
@@ -27,6 +28,14 @@ data class AppConfig(
 
     /** Instance-level convenience wrapper — see the companion overload for the actual logic. */
     fun hoconFallbackFor(interval: String): Config = hoconFallbackFor(emaWaveSection, interval)
+
+    /**
+     * Instance-level convenience wrapper for the (symbol, interval) overload -- see the
+     * companion overload for the actual logic. `RegistryConfigResolver` calls this one: it needs
+     * the FULL three-level chain (symbol:interval → interval → default) as a [Config] so a
+     * registry override can be layered on top of all three levels, not just the interval one.
+     */
+    fun hoconFallbackFor(symbol: String, interval: String): Config = hoconFallbackFor(emaWaveSection, symbol, interval)
 
     companion object {
         fun load(): AppConfig = from(ConfigFactory.load().getConfig("app"))
@@ -97,6 +106,33 @@ data class AppConfig(
                 overridesConfig.getConfig("\"$interval\"").withFallback(defaultFallback)
             } else {
                 defaultFallback
+            }
+        }
+
+        /**
+         * The (symbol, interval) sibling of the overload above: the symbol:interval-level
+         * override under `ema-wave.overrides`, if one exists, merged over [hoconFallbackFor] for
+         * [interval] alone. This is the [Config] counterpart of the [EmaWaveConfig] that
+         * [AppConfig.emaWaveConfigFor] resolves for the same (symbol, interval) -- the FULL
+         * three-level chain, not just the interval layer -- because `RegistryConfigResolver`
+         * needs a [Config] it can layer a registry override on top of via `withFallback`, not a
+         * pre-parsed [EmaWaveConfig] it cannot merge into.
+         *
+         * Reuses the overload above for the interval level so the interval-or-default rule stays
+         * written in exactly one place; only the symbol:interval layer is new here. Do NOT
+         * reimplement the interval-or-default choice inline -- see this class's own KDoc on why
+         * the same rule written twice is this project's most expensive recurring defect.
+         */
+        fun hoconFallbackFor(emaWaveConfig: Config, symbol: String, interval: String): Config {
+            val intervalFallback = hoconFallbackFor(emaWaveConfig, interval)
+            if (!emaWaveConfig.hasPath("overrides")) return intervalFallback
+
+            val overridesConfig = emaWaveConfig.getConfig("overrides")
+            val symbolIntervalKey = "$symbol:$interval"
+            return if (overridesConfig.hasPath("\"$symbolIntervalKey\"")) {
+                overridesConfig.getConfig("\"$symbolIntervalKey\"").withFallback(intervalFallback)
+            } else {
+                intervalFallback
             }
         }
     }

@@ -46,12 +46,15 @@ private val logger = KotlinLogging.logger {}
  * ## The fallback is the one HOCON overrides already use
  *
  * The registry supplies only the top layer of an existing merge: [AppConfig.hoconFallbackFor]
- * (extracted from `AppConfig.parseEmaWaveOverrides`) computes the SAME symbol:interval ->
- * interval -> default fallback the HOCON overrides use, so the registry layers over exactly the
- * same chain rather than a second, independently-written one. The same rule written twice is
- * this project's most expensive recurring defect -- it cost a Critical, three Importants and a
- * Minor across one branch, and `ema_wave/execution.py` in the sibling backtest-analyzer repo
- * exists solely because of it. Do not reimplement this fallback here.
+ * (the (symbol, interval) overload) computes the SAME symbol:interval -> interval -> default
+ * fallback chain [AppConfig.emaWaveConfigFor] uses for HOCON overrides, so the registry layers
+ * over the FULL three-level chain rather than just the interval layer -- getting this wrong once
+ * already cost a Critical here: a registry record with an empty `strategyOverrides` (`"{}"`, the
+ * common case) silently discarded a symbol's own HOCON tuning because the fallback used was only
+ * interval-or-default, skipping the symbol:interval level entirely. The same rule written twice
+ * is this project's most expensive recurring defect -- it has now cost a Critical, four
+ * Importants and a Minor across one branch, and `ema_wave/execution.py` in the sibling
+ * backtest-analyzer repo exists solely because of it. Do not reimplement this fallback here.
  *
  * ## Why every lookup re-checks the record's own storageSymbol/interval
  *
@@ -79,7 +82,16 @@ private val logger = KotlinLogging.logger {}
 class RegistryConfigResolver(
     private val hocon: AppConfig,
     private val enforceMembership: Boolean = false,
-    private val malformedOverrideCounter: Counter? = null
+    private val malformedOverrideCounter: Counter? = null,
+    /**
+     * Counts (symbol, interval) pairs that are absent from the registry, or present but
+     * disabled -- incremented every time [isKnown] sees one, REGARDLESS of [enforceMembership].
+     * `application.conf`'s own comment on `enforce-membership` promises unknown symbols are
+     * "processed on HOCON defaults and only counted" when it is false; this is what makes that
+     * true instead of aspirational. Only the DROP decision ([isKnown]'s return value) is gated
+     * by [enforceMembership] -- the count is not.
+     */
+    private val unknownSymbolCounter: Counter? = null
 ) : ConfigResolver {
 
     @Volatile
@@ -107,15 +119,44 @@ class RegistryConfigResolver(
             ?: return hocon.emaWaveConfigFor(symbol, interval)
 
         return cache.computeIfAbsent(CacheKey(key, generationCounter.get())) {
-            val overrideConfig = parseOverrides(overridesJson, key)
-            EmaWaveConfig.from(overrideConfig.withFallback(hocon.hoconFallbackFor(interval)))
+            buildConfig(key, symbol, interval, overridesJson)
         }
     }
 
+    /**
+     * Parses [overridesJson] and merges it over the FULL HOCON chain for (symbol, interval) --
+     * see this class's KDoc, "The fallback is the one HOCON overrides already use" -- containing
+     * failures from either step. [parseOverrides] already contains malformed JSON; this ALSO
+     * contains a well-formed-but-wrong-typed override, e.g. `{"cooldown":{"cooldown_bars":"many"}}`
+     * parses fine but throws `ConfigException.WrongType` out of [EmaWaveConfig.from]'s `getInt`
+     * call. `strategyOverrides` is a free-form jsonb column with no schema validation before it
+     * reaches here, so this must not propagate either: one bad registry row would otherwise kill
+     * the stream thread for every other symbol, exactly the failure mode [parseOverrides] already
+     * guards against for syntax errors.
+     */
+    private fun buildConfig(key: String, symbol: String, interval: String, overridesJson: String): EmaWaveConfig {
+        val overrideConfig = parseOverrides(overridesJson, key)
+        return try {
+            EmaWaveConfig.from(overrideConfig.withFallback(hocon.hoconFallbackFor(symbol, interval)))
+        } catch (e: ConfigException) {
+            logger.warn(e) { "Well-formed but invalid strategyOverrides for $key; using HOCON defaults" }
+            malformedOverrideCounter?.increment()
+            hocon.emaWaveConfigFor(symbol, interval)
+        }
+    }
+
+    /**
+     * True if (symbol, interval) should be treated as known for processing purposes -- this
+     * RETURN VALUE is gated by [enforceMembership], exactly as before. [unknownSymbolCounter] is
+     * incremented whenever the record does not reflect a known, enabled instrument, REGARDLESS
+     * of [enforceMembership] -- see that field's own KDoc for why the count and the drop are two
+     * different things.
+     */
     override fun isKnown(symbol: String, interval: String): Boolean {
-        if (!enforceMembership) return true
-        val record = recordFor("$symbol:$interval", symbol, interval) ?: return false
-        return record.get("enabled") as? Boolean ?: false
+        val record = recordFor("$symbol:$interval", symbol, interval)
+        val enabled = record?.get("enabled") as? Boolean ?: false
+        if (!enabled) unknownSymbolCounter?.increment()
+        return !enforceMembership || enabled
     }
 
     /** Looks up [key] and returns it only if it actually [matches] the queried (symbol, interval). */

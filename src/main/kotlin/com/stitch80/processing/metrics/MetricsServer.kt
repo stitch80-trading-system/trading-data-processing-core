@@ -38,6 +38,17 @@ class MetricsServer(private val config: MetricsConfig) {
     // A sustained non-zero rate means the veto is silently disabled (co-partitioning drift).
     val htfVetoMissingState: Counter = registry.counter("processing.htf_veto.missing_state")
 
+    // Candles for a (symbol, interval) absent from -- or disabled in -- the instrument registry.
+    // Incremented regardless of registry.enforce-membership; only enforcement actually drops the
+    // candle. This is the production signal needed to size the blast radius BEFORE enabling
+    // enforce-membership, since that flag makes unregistered candles vanish with no other trace.
+    val unknownSymbolCounter: Counter = registry.counter("processing.registry.unknown_symbol")
+
+    // A registry strategyOverrides value that failed to parse as HOCON/JSON, or parsed fine but
+    // produced a wrong-typed EmaWaveConfig field. The instrument falls back to HOCON defaults for
+    // that lookup; this counter is the only production signal that a registry row needs fixing.
+    val malformedOverrideCounter: Counter = registry.counter("processing.registry.malformed_override")
+
     init {
         // JVM binders
         JvmMemoryMetrics().bindTo(registry)       // heap + non-heap pools
