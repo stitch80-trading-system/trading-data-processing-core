@@ -24,7 +24,8 @@ object TopicManager {
         requiredTopics: List<String>,
         partitions: Int = 3,
         replicationFactor: Short = 1,
-        retentionMs: Long = 604800000 // 7 days
+        retentionMs: Long = 604800000, // 7 days
+        cleanupPolicy: String = "delete"
     ) {
         logger.info { "Checking Kafka topics — required: $requiredTopics" }
 
@@ -43,12 +44,17 @@ object TopicManager {
 
             logger.info { "Creating ${missing.size} missing topic(s): $missing" }
             val newTopics = missing.map { topicName ->
-                NewTopic(topicName, partitions, replicationFactor).configs(
-                    mapOf(
-                        KafkaTopicConfig.RETENTION_MS_CONFIG to retentionMs.toString(),
-                        KafkaTopicConfig.CLEANUP_POLICY_CONFIG to "delete",
+                if (cleanupPolicy == "compact") {
+                    // No retention.ms here, ever -- see compactedTopicSpec's own doc.
+                    compactedTopicSpec(topicName, partitions, replicationFactor)
+                } else {
+                    NewTopic(topicName, partitions, replicationFactor).configs(
+                        mapOf(
+                            KafkaTopicConfig.RETENTION_MS_CONFIG to retentionMs.toString(),
+                            KafkaTopicConfig.CLEANUP_POLICY_CONFIG to cleanupPolicy,
+                        )
                     )
-                )
+                }
             }
 
             val results = admin.createTopics(newTopics)
@@ -78,4 +84,25 @@ object TopicManager {
             logger.info { "Topic provisioning complete — created $successCount topic(s)" }
         }
     }
+
+    /**
+     * A [NewTopic] spec for a compacted config topic: `cleanup.policy=compact`, and no
+     * `retention.ms` at all -- not even an explicit "unlimited" value. Retention and
+     * compaction interact: a retention.ms on a compacted topic still deletes tombstoned
+     * (and non-tombstoned) records once they age past it, which is exactly the failure
+     * a config topic like `config.instruments` must never have -- an engine that restarts
+     * after the retention window would find its global store missing every instrument
+     * whose record aged out, indistinguishable from that instrument having been removed
+     * from the universe.
+     *
+     * Both the engine (via `ensureTopicsExist(cleanupPolicy = "compact")`) and the
+     * registry publisher (Python, `registry_publish.py`) can create `config.instruments`,
+     * and whichever runs first wins -- `ensureTopicsExist` leaves an existing topic
+     * untouched. The two configs must therefore be identical: 1 partition, compact, no
+     * retention.ms. This function is the one place that shape is defined on this side.
+     */
+    fun compactedTopicSpec(name: String, partitions: Int, replicationFactor: Short = 1): NewTopic =
+        NewTopic(name, partitions, replicationFactor).configs(
+            mapOf(KafkaTopicConfig.CLEANUP_POLICY_CONFIG to "compact")
+        )
 }

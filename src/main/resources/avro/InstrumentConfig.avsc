@@ -1,0 +1,27 @@
+{
+  "namespace": "com.stitch80.processing.avro",
+  "type": "record",
+  "name": "InstrumentConfig",
+  "doc": "One (listing, interval) of the active universe version. Published to the compacted topic config.instruments; a null value is a tombstone meaning the member left the universe.",
+  "fields": [
+    {"name": "versionId", "type": "int", "doc": "universe_version.id this record was published from -- every backtest records it"},
+    {"name": "storageSymbol", "type": "string", "doc": "As it appears in enriched_klines.symbol: BTCUSDT, XYZ:CL, GOLD"},
+    {"name": "interval", "type": "string", "doc": "4h or 1d"},
+    {"name": "apiSymbol", "type": "string", "doc": "What the venue API expects: BTCUSDT, lowercase xyz:CL, GC=F"},
+    {"name": "venue", "type": "string", "doc": "binance | hyperliquid | yahoo"},
+    {"name": "underlying", "type": "string", "doc": "Venue-normalised asset: BTC, XAU, NVDA"},
+    {"name": "family", "type": "string", "doc": "crypto | equity | commodity | index"},
+    {"name": "clusterId", "type": "string", "doc": "Correlation group at rho >= 0.7"},
+    {"name": "contractType", "type": ["null", "string"], "default": null, "doc": "PERPETUAL | TRADIFI_PERPETUAL | HIP3_PERP | HL_PERP; null for yahoo"},
+    {"name": "tier", "type": "string", "doc": "A | B | C -- a property of (listing, interval), not of the listing"},
+    {"name": "barCount", "type": "int", "doc": "From the coverage report, stored rather than derived, so the tier is auditable"},
+    {"name": "feeBps", "type": ["null", "double"], "default": null, "doc": "Round trip; null when costs are not modelled"},
+    {"name": "fundingApr", "type": ["null", "double"], "default": null, "doc": "Annualised percent; null when costs are not modelled"},
+    {"name": "fundingSd", "type": ["null", "double"], "default": null},
+    {"name": "costsModelled", "type": "boolean", "doc": "False for every yahoo listing, unconditionally"},
+    {"name": "mayGateCapital", "type": "boolean", "doc": "Derived: tier == A AND costsModelled. Never asserted independently"},
+    {"name": "enabled", "type": "boolean", "doc": "False means present in the universe but not to be processed"},
+    {"name": "strategyOverrides", "type": "string", "doc": "JSON object of engine-default overrides, {} when none. Parsed as HOCON and layered over the ema-wave defaults by the same withFallback merge HOCON overrides use"},
+    {"name": "overridesVerified", "type": "boolean", "doc": "False means the overrides are carried without current supporting evidence"}
+  ]
+}
