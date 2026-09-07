@@ -68,22 +68,15 @@ fun main() {
         )
     }
 
-    // Per-symbol override keys are exact-match against on-wire symbols; a stale or
-    // typo'd key (e.g. "GOLD:1d" for HIP-3 symbol "XYZ:GOLD") silently deactivates
-    // its tuning. Advisory only — warns and continues.
-    OverrideKeyValidator.warnOnUnmatchableKeys(
-        bootstrapServers = config.kafka.bootstrapServers,
-        patterns = config.kafka.inputTopicPatterns,
-        sections = mapOf(
-            "ema-wave" to config.emaWaveOverrides.keys
-        )
-    )
-
     // Metrics server (registry must exist before the topology so processors can register counters)
     val metricsServer = MetricsServer(config.metrics)
 
-    // Build topology using the Processor API
-    val topology = buildTopology(config, metricsServer)
+    // Build topology using the Processor API. configResolver is captured via the callback below
+    // so the override-key validator (after streams.start(), see there for why) can check
+    // registry membership through the SAME resolver instance the topology attaches to its
+    // global store, rather than a second, never-attached one.
+    var configResolver: ConfigResolver? = null
+    val topology = buildTopology(config, metricsServer) { configResolver = it }
     logger.info { "Topology:\n${topology.describe()}" }
 
     // Kafka Streams properties
@@ -122,6 +115,23 @@ fun main() {
     streams.start()
     healthServer.start()
 
+    // Per-symbol override keys are exact-match against on-wire symbols; a stale or
+    // typo'd key (e.g. "GOLD:1d" for HIP-3 symbol "XYZ:GOLD") silently deactivates
+    // its tuning. Runs here, after streams.start(), rather than at the top of main(): with
+    // the registry enabled this checks membership through configResolver, and that resolver's
+    // backing global store is only populated once Kafka Streams restores it — which start()
+    // blocks on for global stores — so by this point the check reflects real registry
+    // membership rather than an empty, just-constructed resolver. Advisory only — warns and
+    // continues.
+    OverrideKeyValidator.warnOnUnmatchableKeys(
+        bootstrapServers = config.kafka.bootstrapServers,
+        patterns = config.kafka.inputTopicPatterns,
+        sections = mapOf(
+            "ema-wave" to config.emaWaveOverrides.keys
+        ),
+        resolver = if (config.registry.enabled) configResolver else null
+    )
+
     logger.info { "trading-data-processing-core is running." }
     latch.await()
 }
@@ -147,8 +157,17 @@ private const val BACKTEST_PROCESSOR_NAME = "backtest-processor"
  * Internal (not private) rather than `main()`-only so [com.stitch80.processing.topology.RegistryTopologyTest]
  * can build a real topology with [org.apache.kafka.streams.TopologyTestDriver] -- testing this
  * through `main()` would need a live broker.
+ *
+ * [onConfigResolverCreated] is invoked exactly once, synchronously, with whichever
+ * [ConfigResolver] this call builds (Hocon- or Registry-backed) -- `main()` uses it to get a
+ * handle it can hand to `OverrideKeyValidator` once `streams.start()` returns. A no-op by
+ * default, so every existing caller (including RegistryTopologyTest) is unaffected.
  */
-internal fun buildTopology(config: AppConfig, metricsServer: MetricsServer? = null): Topology {
+internal fun buildTopology(
+    config: AppConfig,
+    metricsServer: MetricsServer? = null,
+    onConfigResolverCreated: (ConfigResolver) -> Unit = {}
+): Topology {
     val topology = Topology()
 
     val timestampExtractor = CandleTimestampExtractor()
@@ -194,6 +213,7 @@ internal fun buildTopology(config: AppConfig, metricsServer: MetricsServer? = nu
     } else {
         HoconConfigResolver(config)
     }
+    onConfigResolverCreated(configResolver)
 
     // ══════════════════════════════════════════════
     // REAL-TIME BRANCH
