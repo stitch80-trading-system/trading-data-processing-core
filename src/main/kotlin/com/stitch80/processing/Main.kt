@@ -191,6 +191,7 @@ internal fun buildTopology(
     val configResolver: ConfigResolver = if (config.registry.enabled) {
         val registryConfigResolver = RegistryConfigResolver(
             hocon = config,
+            // Inert -- see RegistryConfigResolver's enforceMembership KDoc; IndicatorProcessor reads appConfig.registry.enforceMembership.
             enforceMembership = config.registry.enforceMembership,
             malformedOverrideCounter = metricsServer?.malformedOverrideCounter,
             unknownSymbolCounter = metricsServer?.unknownSymbolCounter

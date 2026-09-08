@@ -2,7 +2,7 @@
   "namespace": "com.stitch80.processing.avro",
   "type": "record",
   "name": "InstrumentConfig",
-  "doc": "One (listing, interval) of the active universe version. Published to the compacted topic config.instruments; a null value is a tombstone meaning the member left the universe.",
+  "doc": "One (listing, interval) of the active universe version. Published to the compacted topic config.instruments; a null value is a tombstone meaning the member left the universe. Illustrative documentation only: this file is not loaded by the engine at build or run time -- production uses GenericAvroSerde with the reader schema coming from Schema Registry. The authoritative schema is the one devops/scripts/registry_publish.py registers with Schema Registry as INSTRUMENT_CONFIG_SCHEMA, and Schema Registry's BACKWARD compatibility check on that registration is what actually enforces this contract, not this file.",
   "fields": [
     {"name": "versionId", "type": "int", "doc": "universe_version.id this record was published from -- every backtest records it"},
     {"name": "storageSymbol", "type": "string", "doc": "As it appears in enriched_klines.symbol: BTCUSDT, XYZ:CL, GOLD"},
