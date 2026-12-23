@@ -184,7 +184,9 @@ names. A missing or invalid override falls back to HOCON, and invalid ones are c
 | `ema-wave.forward-signals` | `EMA_WAVE_FORWARD_SIGNALS` | Whether signals are published to the `signals` topic. Off means they appear only as fields on enriched records. |
 
 When forwarding is on, a signal is published only if its candle closed within
-`max-signal-age-ms` (5 minutes by default), so warmup history does not produce notifications.
+`max-signal-age-ms` (5 minutes by default), so warmup history does not produce notifications. A signal
+from a candle whose close time is more than `max-future-skew-ms` ahead of the clock is not
+forwarded either.
 
 ### Operations
 
@@ -193,7 +195,7 @@ When forwarding is on, a signal is published only if its candle closed within
 
 ## Testing
 
-`./gradlew test` needs no broker, Schema Registry or database. There are 191 tests in 29 classes;
+`./gradlew test` needs no broker, Schema Registry or database. There are 194 tests in 30 classes;
 188 run and 2 are disabled (the golden-file regeneration helper and a debugging aid).
 
 - **Unit tests** for the ATR, ADX, EMA and swing-pivot calculators, stop-loss strategies, entry

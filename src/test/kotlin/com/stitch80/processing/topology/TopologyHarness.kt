@@ -71,6 +71,13 @@ internal class TopologyHarness(
         serde.deserializer()
     )
 
+    private val signalsTopic by lazy {
+        driver.createOutputTopic(config.kafka.signalsTopic, Serdes.String().deserializer(), serde.deserializer())
+    }
+
+    /** Signals forwarded to the signals topic since the last call. */
+    fun signals(): List<GenericRecord> = signalsTopic.readValuesToList()
+
     /** Pipes bar number [bar] of the test series. [headers] are warmup marker header names. */
     fun pipe(
         bar: Int,

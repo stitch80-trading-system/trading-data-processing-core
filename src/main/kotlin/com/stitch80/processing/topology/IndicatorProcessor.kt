@@ -505,10 +505,12 @@ class IndicatorProcessor(
     private fun forwardSignal(signal: SignalResult, candle: CandleInput, record: Record<String, GenericRecord>) {
         if (signal.signal == null || signalsSinkName == null) return
 
-        val signalAge = System.currentTimeMillis() - candle.closeTime
-        if (signalAge > maxSignalAgeMs) {
+        val signalAge = clock.millis() - candle.closeTime
+        // A close time ahead of the clock is not a recent candle, so the age limit must not pass it.
+        val closesAhead = maxSignalAgeMs != Long.MAX_VALUE && signalAge < -appConfig.kafka.maxFutureSkewMs
+        if (signalAge > maxSignalAgeMs || closesAhead) {
             logger.debug {
-                "Signal suppressed (age ${signalAge}ms > max ${maxSignalAgeMs}ms): " +
+                "Signal suppressed (age ${signalAge}ms, max ${maxSignalAgeMs}ms): " +
                         "${signal.signal} for ${candle.symbol}:${candle.interval}"
             }
             return
