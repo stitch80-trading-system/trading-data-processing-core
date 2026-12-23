@@ -40,7 +40,7 @@ import java.util.Properties
  * `entry.volume-confirmation = false`). `open_time` is parsed as UTC; `closeTime` is derived
  * as `openTime + 4h - 1ms`; `baseVolume`/`quoteVolume` are set to `"0"` and `numberOfTrades`
  * to `0`. Every candle has `isClosed = true` (direct `processClosedCandle` path) and carries
- * no headers, so `shouldSkipForWarmup` never skips a bar — all 400 are processed, in file
+ * no headers, so there is no warmup reset and no bar repeats — all 400 are processed, in file
  * order, through a single `IndicatorProcessor` instance so indicator/EMA state accumulates
  * normally across the run.
  *

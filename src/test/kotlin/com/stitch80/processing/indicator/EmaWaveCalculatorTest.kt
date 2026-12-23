@@ -98,19 +98,18 @@ class EmaWaveCalculatorTest {
         assertThat(state.emaWave34High - state.emaWave34Low).isCloseTo(10.0, within(1e-12))
     }
 
-    // KNOWN: F8 in docs/plans/2026-09-04-phase3-test-plan.md — reachable in Phase 4 when periods become registry-driven.
     @Test
-    fun `KNOWN issue F8 - a restored warmupCount past the period with a NaN EMA never recovers`() {
+    fun `a restored warmupCount past the period with an empty EMA is seeded again`() {
         val config = EmaWaveRibbonConfig(ribbonPeriod = 34, signalFastPeriod = 8, signalSlowPeriod = 21)
         val calculator = EmaWaveCalculator(config)
         // Simulates state restored from RocksDB after a period change: warmupCount is already
         // past the fast period, but emaWave8 was never seeded under the new period (stays NaN).
         val state = IndicatorState(emaWaveWarmupCount = 10)
 
-        calculator.calculate(high = 50.0, close = 50.0, low = 50.0, state = state)
+        repeat(7) { calculator.calculate(high = 50.0, close = 50.0, low = 50.0, state = state) }
         assertThat(state.emaWave8).isNaN()
 
-        repeat(4) { calculator.calculate(high = 50.0, close = 50.0, low = 50.0, state = state) }
-        assertThat(state.emaWave8).isNaN()
+        calculator.calculate(high = 50.0, close = 50.0, low = 50.0, state = state)
+        assertThat(state.emaWave8).isCloseTo(50.0, within(1e-12))
     }
 }

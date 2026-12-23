@@ -52,7 +52,7 @@ class IndicatorProcessorRegistryTest {
         assertNull(processor.detectorsForTest("BTCUSDT", "1d").adxCalc) // mode NONE -> no ADX
 
         resolver.onRecordChanged("BTCUSDT:1d", """{"regime_filter":{"mode":"ADX"}}""")
-        processor.process(Record(SYMBOL, candle("BTCUSDT", "1d"), 0L))
+        processor.process(Record(SYMBOL, candle("BTCUSDT", "1d", bar = 1), 0L))
         assertNotNull(processor.detectorsForTest("BTCUSDT", "1d").adxCalc) // rebuilt
     }
 
@@ -66,7 +66,7 @@ class IndicatorProcessorRegistryTest {
 
         processor.process(Record(SYMBOL, candle("BTCUSDT", "1d"), 0L))
         val first = processor.detectorsForTest("BTCUSDT", "1d")
-        processor.process(Record(SYMBOL, candle("BTCUSDT", "1d"), 0L))
+        processor.process(Record(SYMBOL, candle("BTCUSDT", "1d", bar = 1), 0L))
         assertSame(first, processor.detectorsForTest("BTCUSDT", "1d"))
     }
 
@@ -182,12 +182,12 @@ class IndicatorProcessorRegistryTest {
         return context
     }
 
-    private fun candle(symbol: String, interval: String): GenericRecord =
+    private fun candle(symbol: String, interval: String, bar: Int = 0): GenericRecord =
         GenericData.Record(klineSchema).apply {
             put("symbol", symbol)
             put("interval", interval)
-            put("openTime", OPEN_TIME)
-            put("closeTime", OPEN_TIME + BAR_DURATION_MS - 1)
+            put("openTime", OPEN_TIME + bar * BAR_DURATION_MS)
+            put("closeTime", OPEN_TIME + (bar + 1) * BAR_DURATION_MS - 1)
             put("open", 100.0)
             put("high", 101.0)
             put("low", 99.0)

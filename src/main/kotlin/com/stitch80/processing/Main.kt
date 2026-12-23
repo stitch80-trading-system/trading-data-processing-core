@@ -244,7 +244,8 @@ internal fun buildTopology(
                 enrichedSinkName = IndicatorProcessor.ENRICHED_SINK_NAME,
                 signalsSinkName = IndicatorProcessor.SIGNALS_SINK_NAME,
                 maxSignalAgeMs = config.kafka.maxSignalAgeMs,
-                configResolver = configResolver
+                configResolver = configResolver,
+                metrics = metricsServer?.processing
             )
         },
         "realtime-source"
@@ -304,7 +305,8 @@ internal fun buildTopology(
                 signalsSinkName = null,  // no signals from backtest
                 maxSignalAgeMs = Long.MAX_VALUE,
                 resetOnWarmup = true,    // backtest: reset state on warmup replay for idempotent rebuilds
-                configResolver = configResolver
+                configResolver = configResolver,
+                metrics = metricsServer?.processing
             )
         },
         "backtest-source"
