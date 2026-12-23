@@ -14,7 +14,7 @@ import org.junit.jupiter.api.Test
  * `state.rsiPrevClose`, a field RsiCalculator overwrites with the CURRENT bar's close before
  * ATR ever runs. Since low <= close <= high, both gap terms of the TR formula always
  * collapsed, so True Range silently degenerated to `high - low` on every bar and every price
- * gap was hidden. ATR feeds Divergence+Momentum SL/TP, the EMA Wave ATR_OFFSET initial stop,
+ * gap was hidden. ATR feeds the EMA Wave ATR_OFFSET initial stop,
  * the RIBBON_TRAIL/CHANDELIER trailing stops, and the ATR regime filter, so an understated TR
  * understates every stop distance computed from it — worst on gapping instruments. These tests
  * pin the fixed behaviour — reading `state.prevClose`, which IndicatorProcessor maintains

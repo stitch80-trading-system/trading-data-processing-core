@@ -1,10 +1,10 @@
 package com.stitch80.processing.signal
 
 data class SignalResult(
-    val signal: String? = null,        // "BUY", "SELL", or null
-    val signalType: String? = null,    // "DIVERGENCE", "MOMENTUM", "HIDDEN_DIVERGENCE", "REVERSAL_CANDLE", etc.
-    val signalSource: String? = null,  // "DIVERGENCE_MOMENTUM" or "EMA_WAVE"
-    val slStrategy: String? = null,    // "NONE", "FIXED_PCT", "ATR", "TIME_DECAY", "ATR_OFFSET", etc.
+    val signal: String? = null,        // "BUY", "SELL", "EXIT_LONG", "EXIT_SHORT", or null
+    val signalType: String? = null,    // Entry trigger ("EMA21_CONFLUENCE", etc.) or "TRAILING_SL_<strategy>"
+    val signalSource: String? = null,  // "EMA_WAVE"
+    val slStrategy: String? = null,    // "ATR_OFFSET", "RECENT_SWING" or "RIBBON_OFFSET"
     val slPct: Double? = null,         // Stop-loss distance as percentage
     val slPrice: Double? = null,       // Initial stop-loss price level
     val tp1Price: Double? = null,      // Take-profit level 1 (conservative)

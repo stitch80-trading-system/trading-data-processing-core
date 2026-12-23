@@ -25,16 +25,15 @@ import java.util.Properties
 /**
  * Golden-file regression test for the EMA Wave signal engine (Phase 3 task 3.5).
  *
- * Purpose: Phase 4 rewrites `AppConfig`. This test's only job is to make that rewrite
- * *unable* to change emitted signals without someone noticing — it pins the exact BUY/SELL
- * set (and SL) the engine produces over a fixed 400-bar BTCUSDT 4h slice, replayed through
- * the real production topology (`IndicatorProcessor` driven by the real `AppConfig.load()`),
- * not through the calculator/detector directly. Driving those directly (as the unit tests do)
- * would not exercise config *resolution*, which is exactly what Phase 4 is about to change.
+ * Purpose: make it impossible for a change to config resolution or indicator maths to alter
+ * emitted signals without someone noticing — it pins the exact BUY/SELL set (and SL) the engine
+ * produces over a fixed 400-bar BTCUSDT 4h slice, replayed through the real production processor
+ * (`IndicatorProcessor` driven by the real `AppConfig.load()`), not through the
+ * calculator/detector directly. Driving those directly (as the unit tests do) would not exercise
+ * config *resolution*.
  *
- * Harness: copied from [IndicatorProcessorHtfObservabilityTest] — `MockProcessorContext` +
- * an in-memory `KeyValueStore` + `IndicatorProcessor`, driven with hand-built kline
- * `GenericRecord`s.
+ * Harness: `MockProcessorContext` + an in-memory `KeyValueStore` + `IndicatorProcessor`, driven
+ * with hand-built kline `GenericRecord`s.
  *
  * Fixture: `src/test/resources/golden/btcusdt_4h_slice.csv`, 400 BTCUSDT 4h bars,
  * `open_time,open,high,low,close` (no volume column — harmless, since
@@ -52,13 +51,10 @@ import java.util.Properties
  *
  * Two cases over the *same* slice, because config resolution differs:
  *   - **default**: `AppConfig.emaWaveConfigFor("BTCUSDT", "4h")` falls through to the plain
- *     `ema-wave` defaults. Verified by reading `application.conf`: `symbols/BTCUSDT.conf` is
- *     `include`d only inside the *divergence* `signal.overrides` block and touches nothing
- *     under `ema-wave`; the only `ema-wave.overrides` keys anywhere are `"XYZ:*:1d"`
- *     commodity/forex/NVDA entries, none of which match `BTCUSDT` or a bare `"4h"`. So
+ *     `ema-wave` defaults, since no `ema-wave.overrides` key matches `BTCUSDT:4h` or `4h`. So
  *     `regime-filter.mode = "NONE"` and `AdxCalculator` is never even constructed
- *     (`IndicatorProcessor.kt:103-104` builds it only in ADX mode) — this case alone gives the
- *     ADX path zero end-to-end coverage.
+ *     (`IndicatorProcessor` builds it only in ADX mode) — this case alone gives the ADX path zero
+ *     end-to-end coverage.
  *   - **ADX**: same slice, `AppConfig.load()` copied with `emaWave.regimeFilter.mode = "ADX"`.
  *     The copy is proven to actually be the config in effect: the test asserts
  *     `emaWaveConfigFor("BTCUSDT", "4h").regimeFilter.mode == "ADX"` before replaying (no
@@ -77,7 +73,7 @@ import java.util.Properties
  *
  *   1. In this file, remove (or comment out) the `@Disabled` annotation on
  *      [regenerateGoldenFiles].
- *   2. `export JAVA_HOME=/Users/stitch80/Library/Java/JavaVirtualMachines/corretto-21.0.11/Contents/Home`
+ *   2. `export JAVA_HOME=<path to a JDK 21>`
  *      (required for every Gradle invocation in this repo — see the phase-3 test plan, §5).
  *   3. `./gradlew test --tests '*EmaWaveGoldenFileTest.regenerateGoldenFiles*'` — this
  *      overwrites both `btcusdt_4h_expected_signals.csv` and
@@ -199,7 +195,7 @@ class EmaWaveGoldenFileTest {
         }
     }
 
-    // ── Pipeline plumbing (copied pattern from IndicatorProcessorHtfObservabilityTest) ──────
+    // ── Pipeline plumbing (MockProcessorContext harness) ──────
 
     private fun runPipeline(config: AppConfig): List<GeneratedSignal> {
         val props = Properties().apply {

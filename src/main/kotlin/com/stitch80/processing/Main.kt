@@ -57,8 +57,8 @@ fun main() {
         retentionMs = config.kafka.signalsTopicRetentionMs
     )
 
-    // The HTF veto reads higher-TF state from the task-local store, which requires all
-    // kline topics of a symbol to have equal partition counts. Fail fast if they drifted.
+    // Require equal partition counts across all kline topics of a symbol, and fail fast if they
+    // drifted. Left over from a removed higher-timeframe veto that read across intervals.
     if (System.getenv("COPARTITION_CHECK").equals("false", ignoreCase = true)) {
         logger.warn { "COPARTITION_CHECK=false — skipping kline co-partitioning validation" }
     } else {
@@ -144,12 +144,12 @@ private const val BACKTEST_PROCESSOR_NAME = "backtest-processor"
  *
  * Two parallel branches with isolated state stores:
  *
- * REAL-TIME BRANCH (raw.binance.klines.*):
+ * REAL-TIME BRANCH (raw.binance.klines.*, raw.hyperliquid.klines.*):
  *   realtime-source → realtime-processor (indicator-state)
  *     → enriched-sink (enriched.klines)
  *     → signals-sink  (signals, with age guard)
  *
- * BACKTEST BRANCH (hist.binance.klines.*):
+ * BACKTEST BRANCH (hist.binance.klines.*, hist.hyperliquid.klines.*, proxy.yahoo.klines.*):
  *   backtest-source → backtest-processor (indicator-state-backtest)
  *     → enriched-backtest-sink (enriched.klines.backtest)
  *     [no signals — backtest data never generates live trading signals]
@@ -244,7 +244,6 @@ internal fun buildTopology(
                 enrichedSinkName = IndicatorProcessor.ENRICHED_SINK_NAME,
                 signalsSinkName = IndicatorProcessor.SIGNALS_SINK_NAME,
                 maxSignalAgeMs = config.kafka.maxSignalAgeMs,
-                htfStateMissingCounter = metricsServer?.htfVetoMissingState,
                 configResolver = configResolver
             )
         },
@@ -305,7 +304,6 @@ internal fun buildTopology(
                 signalsSinkName = null,  // no signals from backtest
                 maxSignalAgeMs = Long.MAX_VALUE,
                 resetOnWarmup = true,    // backtest: reset state on warmup replay for idempotent rebuilds
-                htfStateMissingCounter = metricsServer?.htfVetoMissingState,
                 configResolver = configResolver
             )
         },

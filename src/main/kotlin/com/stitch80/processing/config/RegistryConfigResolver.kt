@@ -14,8 +14,8 @@ import java.util.concurrent.atomic.AtomicLong
 private val logger = KotlinLogging.logger {}
 
 /**
- * [ConfigResolver] backed by the `config.instruments` compacted-topic global store (Phase 4
- * Task 6/7). Wraps a [ReadOnlyKeyValueStore] of `"<symbol>:<interval>"` -> `InstrumentConfig`
+ * [ConfigResolver] backed by the `config.instruments` compacted-topic global store (Phase 4).
+ * Wraps a [ReadOnlyKeyValueStore] of `"<symbol>:<interval>"` -> `InstrumentConfig`
  * Avro records, and the [AppConfig] those records' overrides are layered onto.
  *
  * ## The store is attached, not constructed with
@@ -48,13 +48,9 @@ private val logger = KotlinLogging.logger {}
  * The registry supplies only the top layer of an existing merge: [AppConfig.hoconFallbackFor]
  * (the (symbol, interval) overload) computes the SAME symbol:interval -> interval -> default
  * fallback chain [AppConfig.emaWaveConfigFor] uses for HOCON overrides, so the registry layers
- * over the FULL three-level chain rather than just the interval layer -- getting this wrong once
- * already cost a Critical here: a registry record with an empty `strategyOverrides` (`"{}"`, the
- * common case) silently discarded a symbol's own HOCON tuning because the fallback used was only
- * interval-or-default, skipping the symbol:interval level entirely. The same rule written twice
- * is this project's most expensive recurring defect -- it has now cost a Critical, four
- * Importants and a Minor across one branch, and `ema_wave/execution.py` in the sibling
- * backtest-analyzer repo exists solely because of it. Do not reimplement this fallback here.
+ * over the FULL three-level chain rather than just the interval layer. Getting this wrong means a
+ * registry record with an empty `strategyOverrides` (`"{}"`, the common case) silently discards a
+ * symbol's own HOCON tuning. Do not reimplement this fallback here.
  *
  * ## Why every lookup re-checks the record's own storageSymbol/interval
  *

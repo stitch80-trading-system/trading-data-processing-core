@@ -17,8 +17,8 @@ import com.stitch80.processing.state.IndicatorState
  *
  * Both builders default to the production values in `application.conf`, so a test overrides
  * only the one knob it is actually about and the rest stays realistic. Constructing the config
- * directly (rather than loading HOCON) keeps each test independent of the config file, which
- * Phase 4 is about to replace with a registry.
+ * directly (rather than loading HOCON) keeps each test independent of the config file and of the
+ * instrument registry.
  *
  * The ribbon defaults describe a wide, unambiguous channel — EMA(34 Low) 90, EMA(34 Close) 100,
  * EMA(34 High) 110 — so "inside the ribbon", "above" and "below" are obvious at a glance and a

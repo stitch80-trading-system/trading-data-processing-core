@@ -4,10 +4,9 @@ import org.assertj.core.api.Assertions.assertThat
 import org.junit.jupiter.api.Test
 
 /**
- * The HTF veto in IndicatorProcessor reads higher-timeframe state from the task-local
- * state store. That only works when all kline topics of the same symbol (one topic per
- * interval, keyed by symbol) have identical partition counts, so that a symbol's records
- * land on the same partition NUMBER — and therefore the same Streams task — across topics.
+ * [CopartitionValidator] requires all kline topics of the same symbol (one topic per interval,
+ * keyed by symbol) to have identical partition counts, so that a symbol's records land on the
+ * same partition NUMBER — and therefore the same Streams task — across topics.
  *
  * These tests pin down the grouping rule: topics are grouped by name minus the trailing
  * ".<interval>" segment; counts must be equal within a group. Differences ACROSS groups

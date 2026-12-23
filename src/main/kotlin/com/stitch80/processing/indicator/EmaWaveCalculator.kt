@@ -9,7 +9,6 @@ import com.stitch80.processing.state.IndicatorState
  * - EMA(signalFastPeriod) and EMA(signalSlowPeriod) on Close — signal EMAs for crossover
  *
  * Uses SMA seed for the first N bars per EMA, then switches to recursive EMA.
- * Warmup is completely separate from the existing EmaCalculator (different periods, different price inputs).
  */
 class EmaWaveCalculator(private val config: EmaWaveRibbonConfig) {
 

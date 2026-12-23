@@ -11,7 +11,6 @@ import com.stitch80.processing.signal.EmaWaveSignalDetector
 import com.stitch80.processing.signal.SignalResult
 import com.stitch80.processing.state.EmaWaveSwingCandle
 import com.stitch80.processing.state.IndicatorState
-import io.micrometer.core.instrument.Counter
 import java.time.Instant
 import mu.KotlinLogging
 import org.apache.avro.generic.GenericRecord
@@ -38,7 +37,6 @@ class IndicatorProcessor(
     private val signalsSinkName: String? = SIGNALS_SINK_NAME,
     private val maxSignalAgeMs: Long = Long.MAX_VALUE,
     private val resetOnWarmup: Boolean = false,
-    private val htfStateMissingCounter: Counter? = null,
     /**
      * Where EMA Wave config comes from. Defaulted to the pre-Phase-4 [HoconConfigResolver] over
      * this SAME [appConfig] -- which still supplies [atrCalc] and [appConfig.indicators]
@@ -85,12 +83,6 @@ class IndicatorProcessor(
      * the long-accumulated indicator state.
      */
     private val warmupSkipKeys = mutableSetOf<String>()
-
-    /**
-     * HTF keys already warned about missing state — first miss per key logs WARN,
-     * repeats log DEBUG. Cleared when the state appears so a later regression warns again.
-     */
-    private val warnedHtfKeys = mutableSetOf<String>()
 
     private fun detectorsFor(symbol: String, interval: String): IntervalDetectors {
         val currentGeneration = configResolver.generation()

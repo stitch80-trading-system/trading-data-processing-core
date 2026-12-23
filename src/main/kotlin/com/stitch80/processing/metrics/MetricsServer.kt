@@ -34,8 +34,7 @@ class MetricsServer(private val config: MetricsConfig) {
     val buySignals: Counter = registry.counter("processing.signals.generated", "signal", "BUY")
     val sellSignals: Counter = registry.counter("processing.signals.generated", "signal", "SELL")
 
-    // Signals that passed the HTF veto unfiltered because the higher-TF state was absent.
-    // A sustained non-zero rate means the veto is silently disabled (co-partitioning drift).
+    // Never incremented: left over from a removed higher-timeframe veto.
     val htfVetoMissingState: Counter = registry.counter("processing.htf_veto.missing_state")
 
     // Candles for a (symbol, interval) absent from -- or disabled in -- the instrument registry.

@@ -19,10 +19,8 @@ private val logger = KotlinLogging.logger {}
  *
  *   - **Registry enabled** (non-null resolver): a key is dead if [ConfigResolver.isKnown] says
  *     its (symbol, interval) is not in the active universe — the registry's own, direct opinion,
- *     a stronger source of truth than inferring membership from topic names. This inherits
- *     `RegistryConfigResolver.isKnown`'s own enforce-membership coupling: with enforce-membership
- *     off, every (symbol, interval) is "known" (the engine drops nothing in that mode either — see
- *     that class's KDoc), so this check only starts reporting real signal once enforcement is on.
+ *     a stronger source of truth than inferring membership from topic names. `isKnown` is a pure
+ *     membership answer and does not depend on `registry.enforce-membership`.
  *   - **Registry disabled** (resolver null): falls back to the ORIGINAL check, unchanged. The
  *     producers derive both the symbol and the topic name from the same coin id — symbol = coin
  *     uppercased ("XYZ:GOLD"), topic segment = coin lowercased with colons replaced by

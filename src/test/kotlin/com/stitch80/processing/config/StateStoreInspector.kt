@@ -2,6 +2,7 @@ package com.stitch80.processing.config
 
 import com.stitch80.processing.state.IndicatorState
 import com.fasterxml.jackson.module.kotlin.jacksonObjectMapper
+import org.junit.jupiter.api.Disabled
 import org.junit.jupiter.api.Test
 import org.rocksdb.Options
 import org.rocksdb.RocksDB
@@ -10,7 +11,9 @@ import java.io.File
 /**
  * Reads the RocksDB state store directly to inspect indicator values.
  * Only works when the Kafka Streams processor is NOT running.
+ * A manual debugging aid, not a test: remove `@Disabled` to run it locally.
  */
+@Disabled("manual debugging aid, not a test")
 class StateStoreInspector {
 
     private val stateDir = "/tmp/kafka-streams/trading-data-processing-core/0_0/rocksdb/indicator-state"
