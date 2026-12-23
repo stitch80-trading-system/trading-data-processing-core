@@ -13,6 +13,7 @@ import com.stitch80.processing.signal.EmaWaveSignalDetector
 import com.stitch80.processing.signal.SignalResult
 import com.stitch80.processing.state.EmaWaveSwingCandle
 import com.stitch80.processing.state.IndicatorState
+import java.time.Clock
 import java.time.Instant
 import java.util.concurrent.TimeUnit
 import mu.KotlinLogging
@@ -47,7 +48,9 @@ class IndicatorProcessor(
      * file test) constructs this processor and exercises the identical resolution path.
      */
     private val configResolver: ConfigResolver = HoconConfigResolver(appConfig),
-    private val metrics: ProcessingMetrics? = null
+    private val metrics: ProcessingMetrics? = null,
+    /** Wall-clock time, against which candle open times are checked. */
+    private val clock: Clock = Clock.systemUTC()
 ) : Processor<String, GenericRecord, String, GenericRecord> {
 
     private lateinit var context: ProcessorContext<String, GenericRecord>
@@ -82,6 +85,7 @@ class IndicatorProcessor(
 
     private val staleWarnings = WarningThrottle()
     private val gapWarnings = WarningThrottle()
+    private val invalidTimeWarnings = WarningThrottle()
 
     /** Lets one warning through per interval and counts the occurrences it stands for. */
     private class WarningThrottle {
@@ -213,6 +217,54 @@ class IndicatorProcessor(
         return interval.dropLast(1).toLongOrNull()?.takeIf { it > 0 }?.times(unitMs)
     }
 
+    /** The latest open time a candle can plausibly have now. */
+    private fun latestOpenTime(): Long = clock.millis() + appConfig.kafka.maxFutureSkewMs
+
+    /**
+     * A series only moves forward in time, so one record dated far ahead would make every real
+     * candle after it look stale. Such records, and ones with no usable times, are rejected.
+     */
+    private fun hasPlausibleTimes(candle: CandleInput): Boolean =
+        candle.openTime > 0 && candle.closeTime > candle.openTime && candle.openTime <= latestOpenTime()
+
+    private fun dropInvalidTime(candle: CandleInput, stateKey: String) {
+        metrics?.skipped(SkipReason.INVALID_TIME)?.increment()
+        logger.debug { "Dropping $stateKey candle, openTime=${candle.openTime}, closeTime=${candle.closeTime}" }
+
+        val dropped = invalidTimeWarnings.record() ?: return
+        logger.warn {
+            "Dropped $dropped candle record(s) with implausible times since the last warning, latest for " +
+                "$stateKey with openTime=${candle.openTime}, closeTime=${candle.closeTime}"
+        }
+    }
+
+    /**
+     * Loads a series' state, repairing positions in time that lie far in the future: left in
+     * place, they would block the series until its state was deleted. The margin is the wide
+     * `state-repair-skew-ms`, not the one for incoming records, because a host clock that runs
+     * behind makes recent, correct state look ahead, and discarding that would replay history.
+     */
+    private fun loadState(stateKey: String): IndicatorState? {
+        val state = stateStore[stateKey] ?: return null
+        val latest = clock.millis() + appConfig.kafka.stateRepairSkewMs
+        val lastClosed = lastClosedOpenTime(state)
+        val buffered = state.bufferedCandleOpenTime
+        if (lastClosed <= latest && buffered <= latest) return state
+
+        logger.warn {
+            "Ignoring stored times far in the future for $stateKey: last processed openTime=$lastClosed, " +
+                "buffered openTime=$buffered"
+        }
+        if (lastClosed > latest) {
+            state.lastClosedOpenTime = -1
+            state.emaWaveSwingCandleWindow.removeAll { it.openTime > latest }
+        }
+        if (buffered > latest) state.bufferedCandleOpenTime = -1
+        // Saved at once: the record being processed may not write the state.
+        stateStore.put(stateKey, state)
+        return state
+    }
+
     override fun process(record: Record<String, GenericRecord>) {
         val candle: CandleInput
         try {
@@ -224,6 +276,15 @@ class IndicatorProcessor(
         }
 
         val stateKey = "${candle.symbol}:${candle.interval}"
+
+        // Before either path, so that a rejected record touches neither the state nor the buffer.
+        if (!hasPlausibleTimes(candle)) {
+            // A warmup reset is a property of the replay, not of this candle: losing it would make
+            // every following candle of the replay stale.
+            resetIfRequested(record, stateKey)
+            dropInvalidTime(candle, stateKey)
+            return
+        }
 
         // === REGISTRY MEMBERSHIP (Phase 4) ===
         // Checked here, before either path below, so an unregistered symbol never even enters
@@ -261,7 +322,7 @@ class IndicatorProcessor(
         // Before the state is loaded: this method writes the loaded object back, which would
         // otherwise restore everything the reset cleared.
         resetIfRequested(record, stateKey)
-        val state = stateStore[stateKey] ?: IndicatorState()
+        val state = loadState(stateKey) ?: IndicatorState()
 
         // An update for a candle already processed, or older than the buffered one, must neither
         // replace the buffer nor count as the close of it.
@@ -293,8 +354,8 @@ class IndicatorProcessor(
             )
             // Process the now-closed candle through the full indicator pipeline
             // The incoming record is stamped with the next candle's time, so restamp it.
-            // A close time the timestamp extractor would reject is not used here either.
-            val closedAt = closedCandle.closeTime.takeIf { it > 0 } ?: record.timestamp()
+            // State saved by an earlier version can buffer a close time that would now be rejected.
+            val closedAt = closedCandle.closeTime.takeIf { it > closedCandle.openTime } ?: record.timestamp()
             processClosedCandle(closedCandle, stateKey, record.withTimestamp(closedAt), existingState = state)
         }
 
@@ -331,7 +392,7 @@ class IndicatorProcessor(
         val startedAt = System.nanoTime()
 
         // Load or create state
-        val state = existingState ?: stateStore[stateKey] ?: IndicatorState()
+        val state = existingState ?: loadState(stateKey) ?: IndicatorState()
 
         // Each candle is processed once and in order.
         val lastClosed = lastClosedOpenTime(state)

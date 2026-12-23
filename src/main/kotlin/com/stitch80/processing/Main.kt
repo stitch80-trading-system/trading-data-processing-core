@@ -22,6 +22,7 @@ import org.apache.kafka.streams.Topology
 import org.apache.kafka.streams.errors.StreamsUncaughtExceptionHandler
 import org.apache.kafka.streams.processor.api.ProcessorSupplier
 import org.apache.kafka.streams.state.Stores
+import java.time.Clock
 import java.util.*
 import java.util.concurrent.CountDownLatch
 
@@ -166,6 +167,7 @@ private const val BACKTEST_PROCESSOR_NAME = "backtest-processor"
 internal fun buildTopology(
     config: AppConfig,
     metricsServer: MetricsServer? = null,
+    clock: Clock = Clock.systemUTC(),
     onConfigResolverCreated: (ConfigResolver) -> Unit = {}
 ): Topology {
     val topology = Topology()
@@ -245,7 +247,8 @@ internal fun buildTopology(
                 signalsSinkName = IndicatorProcessor.SIGNALS_SINK_NAME,
                 maxSignalAgeMs = config.kafka.maxSignalAgeMs,
                 configResolver = configResolver,
-                metrics = metricsServer?.processing
+                metrics = metricsServer?.processing,
+                clock = clock
             )
         },
         "realtime-source"
@@ -306,7 +309,8 @@ internal fun buildTopology(
                 maxSignalAgeMs = Long.MAX_VALUE,
                 resetOnWarmup = true,    // backtest: reset state on warmup replay for idempotent rebuilds
                 configResolver = configResolver,
-                metrics = metricsServer?.processing
+                metrics = metricsServer?.processing,
+                clock = clock
             )
         },
         "backtest-source"

@@ -8,6 +8,7 @@ import io.micrometer.core.instrument.Timer
 enum class SkipReason(val tag: String) {
     UNPARSEABLE("unparseable"),
     UNREGISTERED("unregistered"),
+    INVALID_TIME("invalid_time"),
     STALE("stale")
 }
 

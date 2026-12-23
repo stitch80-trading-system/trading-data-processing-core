@@ -45,7 +45,7 @@ class IndicatorProcessorRegistryTest {
     @Test
     fun `detectors are rebuilt when the resolver generation advances`() {
         val resolver = registryResolverWith("BTCUSDT:1d" to "{}")
-        val processor = IndicatorProcessor(appConfig, configResolver = resolver)
+        val processor = IndicatorProcessor(appConfig, configResolver = resolver, clock = TopologyHarness.CLOCK)
         processor.init(mockContext())
 
         processor.process(Record(SYMBOL, candle("BTCUSDT", "1d"), 0L))
@@ -61,7 +61,7 @@ class IndicatorProcessorRegistryTest {
         // Rebuilding on every record would discard warm indicator state each bar --
         // a correctness bug that looks like a performance one.
         val resolver = registryResolverWith("BTCUSDT:1d" to "{}")
-        val processor = IndicatorProcessor(appConfig, configResolver = resolver)
+        val processor = IndicatorProcessor(appConfig, configResolver = resolver, clock = TopologyHarness.CLOCK)
         processor.init(mockContext())
 
         processor.process(Record(SYMBOL, candle("BTCUSDT", "1d"), 0L))
@@ -81,7 +81,7 @@ class IndicatorProcessorRegistryTest {
         val counter = SimpleCounter()
         val resolver = registryResolverWith("BTCUSDT:1d" to "{}", unknownSymbolCounter = counter)
         val enforcingConfig = appConfig.copy(registry = appConfig.registry.copy(enforceMembership = true))
-        val processor = IndicatorProcessor(enforcingConfig, configResolver = resolver)
+        val processor = IndicatorProcessor(enforcingConfig, configResolver = resolver, clock = TopologyHarness.CLOCK)
         val context = mockContext()
         processor.init(context)
 
@@ -103,7 +103,7 @@ class IndicatorProcessorRegistryTest {
             enforceMembership = false,
             unknownSymbolCounter = counter
         )
-        val processor = IndicatorProcessor(appConfig, configResolver = resolver)
+        val processor = IndicatorProcessor(appConfig, configResolver = resolver, clock = TopologyHarness.CLOCK)
         val context = mockContext()
         processor.init(context)
 
@@ -117,7 +117,7 @@ class IndicatorProcessorRegistryTest {
     fun `with the hocon resolver every candle is processed`() {
         // The enforcement must be opt-in. Defaulting it on would mean an unreachable
         // registry silently stops the whole pipeline.
-        val processor = IndicatorProcessor(appConfig, configResolver = HoconConfigResolver(appConfig))
+        val processor = IndicatorProcessor(appConfig, configResolver = HoconConfigResolver(appConfig), clock = TopologyHarness.CLOCK)
         val context = mockContext()
         processor.init(context)
 

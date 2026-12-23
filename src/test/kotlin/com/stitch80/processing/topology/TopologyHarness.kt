@@ -16,6 +16,9 @@ import org.apache.kafka.streams.TopologyTestDriver
 import org.apache.kafka.streams.state.KeyValueStore
 import org.apache.kafka.streams.test.TestRecord
 import java.nio.file.Files
+import java.time.Clock
+import java.time.Instant
+import java.time.ZoneOffset
 import java.util.Properties
 import java.util.UUID
 
@@ -27,7 +30,8 @@ import java.util.UUID
 internal class TopologyHarness(
     base: AppConfig = AppConfig.load(),
     backtest: Boolean = false,
-    metricsServer: MetricsServer? = null
+    metricsServer: MetricsServer? = null,
+    clock: Clock = CLOCK
 ) : AutoCloseable {
 
     private val registryUrl = "mock://topology-harness-${UUID.randomUUID()}"
@@ -40,7 +44,7 @@ internal class TopologyHarness(
     private val serde = GenericAvroSerde().apply { configure(mapOf("schema.registry.url" to registryUrl), false) }
 
     private val driver = TopologyTestDriver(
-        buildTopology(config, metricsServer),
+        buildTopology(config, metricsServer, clock),
         Properties().apply {
             put(StreamsConfig.APPLICATION_ID_CONFIG, "topology-harness-${UUID.randomUUID()}")
             put(StreamsConfig.BOOTSTRAP_SERVERS_CONFIG, "localhost:9092")
@@ -83,6 +87,16 @@ internal class TopologyHarness(
         input.pipeInput(TestRecord(SYMBOL, value, recordHeaders))
     }
 
+    /** Pipes a closed or open candle with arbitrary times. */
+    fun pipeTimes(openTime: Long, closeTime: Long, isClosed: Boolean = true, headers: List<String> = emptyList()) {
+        val value = candle(0, high = 101.0, low = 99.0, close = 100.0, isClosed = isClosed)
+        value.put("openTime", openTime)
+        value.put("closeTime", closeTime)
+        val recordHeaders = RecordHeaders()
+        headers.forEach { recordHeaders.add(it, byteArrayOf(1)) }
+        input.pipeInput(TestRecord(SYMBOL, value, recordHeaders))
+    }
+
     /** Enriched records forwarded since the last call, with their record timestamps. */
     fun output(): List<TestRecord<String, GenericRecord>> = enriched.readRecordsToList()
 
@@ -100,6 +114,12 @@ internal class TopologyHarness(
         fun openTime(bar: Int): Long = BASE_OPEN_TIME + bar * BAR_MS
 
         fun closeTime(bar: Int): Long = openTime(bar) + BAR_MS - 1
+
+        /**
+         * Fixed wall-clock time later than every fixture candle in this package, so that the check
+         * against future open times does not depend on the date the suite runs on.
+         */
+        val CLOCK: Clock = Clock.fixed(Instant.ofEpochMilli(closeTime(1000)), ZoneOffset.UTC)
 
         fun candle(
             bar: Int,

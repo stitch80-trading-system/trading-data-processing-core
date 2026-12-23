@@ -74,7 +74,11 @@ but not state.
   record is dropped if it is not later than that candle, or is older than the buffered one. A
   closed record for the buffered candle or a later one discards the buffer. Drops are counted in
   `processing.candles.total` with `type="skipped"` and `reason` `stale`, `unregistered` or
-  `unparseable`. Loading older history into a series therefore needs a warmup reset (backtest).
+  `unparseable`. Before any of this, a record is rejected (`reason` `invalid_time`, with a warning)
+  if its `openTime` is not positive, its `closeTime` is not after it, or its `openTime` is more than
+  `max-future-skew-ms` ahead of the clock. Times already in the state are ignored only when they
+  are more than `state-repair-skew-ms` ahead.
+  Loading older history into a series therefore needs a warmup reset (backtest).
   Stale drops warn unless the record is a warmup one. A processed candle that opens more than one
   interval after the previous one is warned about and counted in `processing.candles.gaps`.
   Series that follow exchange trading hours (the Yahoo proxy data) have such breaks at every
@@ -150,6 +154,12 @@ Configuration is HOCON (Typesafe Config) in one file,
 variable override, such as `KAFKA_BOOTSTRAP_SERVERS`, `SCHEMA_REGISTRY_URL`, `KAFKA_APP_ID` and
 `KAFKA_STATE_DIR`. Any setting can also be set with a system property in `JAVA_OPTS`.
 
+`kafka.max-future-skew-ms` (`MAX_FUTURE_SKEW_MS`, 5 minutes by default) is how far ahead of the
+wall clock a candle's open time may be before the record is rejected.
+`kafka.state-repair-skew-ms` (`STATE_REPAIR_SKEW_MS`, 7 days by default) is the same limit for
+times already stored in a series' state. The host clock must be synchronised: while it runs
+behind by more than `max-future-skew-ms`, current candles are rejected and not processed later.
+
 ### Per-symbol overrides
 
 `ema-wave.overrides` holds partial configurations keyed by `interval` or `SYMBOL:interval`.
@@ -183,8 +193,8 @@ When forwarding is on, a signal is published only if its candle closed within
 
 ## Testing
 
-`./gradlew test` needs no broker, Schema Registry or database. There are 182 tests in 28 classes;
-180 run and 2 are disabled (the golden-file regeneration helper and a debugging aid).
+`./gradlew test` needs no broker, Schema Registry or database. There are 191 tests in 29 classes;
+188 run and 2 are disabled (the golden-file regeneration helper and a debugging aid).
 
 - **Unit tests** for the ATR, ADX, EMA and swing-pivot calculators, stop-loss strategies, entry
   triggers and filters, config resolution, record mapping and the startup validators.

@@ -63,7 +63,9 @@ class ProcessingMetricsTest {
         ).withLoggingDisabled().withCachingDisabled().build()
         store.init(context.getStateStoreContext(), store)
         context.addStateStore(store)
-        val processor = IndicatorProcessor(enforcing, configResolver = nothingKnown, metrics = ProcessingMetrics(registry))
+        val processor = IndicatorProcessor(
+            enforcing, configResolver = nothingKnown, metrics = ProcessingMetrics(registry), clock = TopologyHarness.CLOCK
+        )
         processor.init(context)
 
         processor.process(record(TopologyHarness.candle(0, high = 101.0, low = 99.0, close = 100.0)))
