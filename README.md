@@ -49,7 +49,7 @@ but not state.
 | State store | `indicator-state` | `indicator-state-backtest` |
 | Enriched sink | `enriched.klines` | `enriched.klines.backtest` |
 | Signals sink | `signals` | none |
-| Warmup candles | skipped if state already exists | reset state, then replayed |
+| Warmup candles | only those not yet processed | reset state, then replayed |
 
 - **Processor.** Each branch runs
   [`IndicatorProcessor`](src/main/kotlin/com/stitch80/processing/topology/IndicatorProcessor.kt).
@@ -65,9 +65,29 @@ but not state.
 - **Time.** `CandleTimestampExtractor` takes the record time from the candle's `closeTime`, not
   from the time the record was produced, which is meaningless for backfilled data.
 - **Open candles.** A record with `isClosed=false` is buffered in the state store. It is processed
-  when an update with a new `openTime` arrives. Closed records are processed directly.
+  when an update with a new `openTime` arrives. Closed records are processed directly. The output
+  record carries the close time of the candle it describes.
 - **Warmup.** Producers mark warmup candles with the `X-Warmup` header, and the first one per
   series with `X-Warmup-Reset`. The two branches treat them as in the table above.
+- **Input contract.** Each series processes each candle once, in ascending `openTime` order, on
+  both branches. A closed record not later than the last processed candle is dropped. An open
+  record is dropped if it is not later than that candle, or is older than the buffered one. A
+  closed record for the buffered candle or a later one discards the buffer. Drops are counted in
+  `processing.candles.total` with `type="skipped"` and `reason` `stale`, `unregistered` or
+  `unparseable`. Before any of this, a record is rejected (`reason` `invalid_time`, with a warning)
+  if its `openTime` is not positive, its `closeTime` is not after it, or its `openTime` is more than
+  `max-future-skew-ms` ahead of the clock. Times already in the state are ignored only when they
+  are more than `state-repair-skew-ms` ahead.
+  Loading older history into a series therefore needs a warmup reset (backtest).
+  Stale drops warn unless the record is a warmup one. A processed candle that opens more than one
+  interval after the previous one is warned about and counted in `processing.candles.gaps`.
+  Series that follow exchange trading hours (the Yahoo proxy data) have such breaks at every
+  weekend and holiday, so for them the warning and the counter are expected.
+- **Catch-up.** On the real-time branch, warmup candles that a series missed while its producer
+  was down are processed as ordinary closed candles. Their signals are subject to the forwarding
+  flag and age limit.
+- **EMA periods.** The state records the periods its EMAs were built with. When a configured period
+  differs, that EMA warms up again and the trend and crossover state is cleared.
 - **Guarantees.** `processing.guarantee` is `exactly_once_v2`, with one stream thread by default.
 - **Startup checks.** Missing output topics are created. Kline topics of one symbol must have equal
   partition counts, or startup fails (`COPARTITION_CHECK=false` skips this). Per-symbol override
@@ -114,8 +134,13 @@ one engine run is enough to compare them; the configured one is also reported as
 | `RECENT_SWING` | lowest confirmed swing low below the ribbon within the lookback, else `ATR_OFFSET` |
 | `RIBBON_OFFSET` | ribbon low minus a multiple of the ribbon width |
 
-Trailing stop strategies (`RIBBON_TRAIL`, `EMA21_TRAIL`, `STEP_TRAILING`, `CHANDELIER`) exist in
-the code, but the default is `NONE` and they have no tests.
+Trailing stop strategies (`RIBBON_TRAIL`, `EMA21_TRAIL`, `STEP_TRAILING`, `CHANDELIER`) are
+available; the default is `NONE`. With one set, each bar is first tested against the stop carried
+over from the previous bar, and only a surviving position moves its stop for the next bar. A hit
+emits `EXIT_LONG` or `EXIT_SHORT`, whose stop price field holds the fill price: the stop, or the
+open if the bar opened beyond it. A new entry signal evaluates the open position the same way
+first. An opposite signal also closes a surviving position, with exit type `REVERSAL` instead of
+`TRAILING_SL_<strategy>`. An exit and an entry on one candle are two enriched records.
 
 The full rule reference is
 [ema-wave-strategy.md](https://github.com/stitch80-trading-system/docs/blob/main/ema-wave-strategy.md).
@@ -128,6 +153,12 @@ Configuration is HOCON (Typesafe Config) in one file,
 `indicators`, `ema-wave`, `registry`, `health` and `metrics`. Many settings have an environment
 variable override, such as `KAFKA_BOOTSTRAP_SERVERS`, `SCHEMA_REGISTRY_URL`, `KAFKA_APP_ID` and
 `KAFKA_STATE_DIR`. Any setting can also be set with a system property in `JAVA_OPTS`.
+
+`kafka.max-future-skew-ms` (`MAX_FUTURE_SKEW_MS`, 5 minutes by default) is how far ahead of the
+wall clock a candle's open time may be before the record is rejected.
+`kafka.state-repair-skew-ms` (`STATE_REPAIR_SKEW_MS`, 7 days by default) is the same limit for
+times already stored in a series' state. The host clock must be synchronised: while it runs
+behind by more than `max-future-skew-ms`, current candles are rejected and not processed later.
 
 ### Per-symbol overrides
 
@@ -153,17 +184,19 @@ names. A missing or invalid override falls back to HOCON, and invalid ones are c
 | `ema-wave.forward-signals` | `EMA_WAVE_FORWARD_SIGNALS` | Whether signals are published to the `signals` topic. Off means they appear only as fields on enriched records. |
 
 When forwarding is on, a signal is published only if its candle closed within
-`max-signal-age-ms` (5 minutes by default), so warmup history does not produce notifications.
+`max-signal-age-ms` (5 minutes by default), so warmup history does not produce notifications. A signal
+from a candle whose close time is more than `max-future-skew-ms` ahead of the clock is not
+forwarded either.
 
 ### Operations
 
 `/health` and `/ready` are served on port 8180, and Prometheus metrics on port 9190 at `/metrics`
-(JVM, process and registry counters; see the limitations below).
+(JVM, process, candle, signal, processing-duration and registry meters).
 
 ## Testing
 
-`./gradlew test` needs no broker, Schema Registry or database. There are 139 tests in 21 classes;
-137 run and 2 are disabled (the golden-file regeneration helper and a debugging aid).
+`./gradlew test` needs no broker, Schema Registry or database. There are 194 tests in 30 classes;
+188 run and 2 are disabled (the golden-file regeneration helper and a debugging aid).
 
 - **Unit tests** for the ATR, ADX, EMA and swing-pivot calculators, stop-loss strategies, entry
   triggers and filters, config resolution, record mapping and the startup validators.
@@ -222,22 +255,21 @@ Paths such as `docs/plans/...` and `docs/adr/...` in code comments refer to the 
 
 Signals and positions:
 
-- A signal in the opposite direction overwrites the open position state without emitting an exit
-  and without checking the old stop on that bar. This must be fixed before trailing stops are used.
 - The `ema-wave.exit` settings are parsed but not implemented. With the default trailing stop
   `NONE` the engine emits only BUY and SELL, never an exit.
-- With trailing stops on, the stop is updated from the current bar's high or low and then tested
-  against the same bar, which is intrabar look-ahead.
 - The ATR regime filter and the ribbon slope check pass when there is not yet enough history.
 - Resetting the above/below counter after a signal does not reset the trend, so a new run of closes
   outside the ribbon is not required for the next signal.
+- The enriched table is keyed by symbol, interval and open time, so when one bar emits an
+  exit and an entry, the database keeps only the entry. Both remain in the Kafka topic.
 
 State and processing:
 
-- Changing an EMA period for a series that already has state can leave that EMA permanently `NaN`.
+- State saved by an earlier version with EMA Wave disabled has no recoverable last candle time, so
+  the first warmup replay after the upgrade is processed once more for such a series.
 - Every update of an open candle rewrites the whole state object and its changelog record.
-- On the open-candle path, a warmup state reset is undone, and the forwarded record carries the
-  timestamp of the next candle.
+- State saved without EMA periods adopts the configured ones, so a period change made at the same
+  time is only detected for an EMA that is still empty.
 - The partition-count and override-key checks run only at startup, not for topics or registry
   records that appear later.
 
@@ -247,8 +279,6 @@ Leftovers and unverified settings:
   `ao` and `ema` indicator settings.
 - The partition-count startup check is a leftover of a removed higher-timeframe veto. It can
   still stop startup.
-- Some registered metrics are never incremented (candles, signals, processing duration and the
-  higher-timeframe veto counter), so they always read zero.
 - `pyramiding`, `chandelier-lookback` and the take-profit output fields are parsed or declared but
   not used.
 - The per-symbol `ADX` overrides are not supported by current evidence (see ADR 0002).

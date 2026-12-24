@@ -2,7 +2,7 @@ package com.stitch80.processing.signal
 
 data class SignalResult(
     val signal: String? = null,        // "BUY", "SELL", "EXIT_LONG", "EXIT_SHORT", or null
-    val signalType: String? = null,    // Entry trigger ("EMA21_CONFLUENCE", etc.) or "TRAILING_SL_<strategy>"
+    val signalType: String? = null,    // Entry trigger ("EMA21_CONFLUENCE", etc.), "TRAILING_SL_<strategy>" or "REVERSAL"
     val signalSource: String? = null,  // "EMA_WAVE"
     val slStrategy: String? = null,    // "ATR_OFFSET", "RECENT_SWING" or "RIBBON_OFFSET"
     val slPct: Double? = null,         // Stop-loss distance as percentage

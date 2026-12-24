@@ -45,7 +45,7 @@ class RegistryTopologyTest {
     fun `a registry record published before a candle changes how that candle is processed`() {
         val config = configWith(registryEnabled = true)
 
-        TopologyTestDriver(buildTopology(config), streamsProps(config)).use { driver ->
+        TopologyTestDriver(buildTopology(config, clock = TopologyHarness.CLOCK), streamsProps(config)).use { driver ->
             val avroSerializer = avroSerde(config).serializer()
 
             // BTCUSDT:1d carries NO HOCON override at all (regime-filter.mode defaults to NONE).
@@ -92,7 +92,7 @@ class RegistryTopologyTest {
     fun `a tombstone removes an instrument from the store`() {
         val config = configWith(registryEnabled = true)
 
-        TopologyTestDriver(buildTopology(config), streamsProps(config)).use { driver ->
+        TopologyTestDriver(buildTopology(config, clock = TopologyHarness.CLOCK), streamsProps(config)).use { driver ->
             val registryTopic = driver.createInputTopic(
                 config.registry.topic, Serdes.String().serializer(), avroSerde(config).serializer()
             )

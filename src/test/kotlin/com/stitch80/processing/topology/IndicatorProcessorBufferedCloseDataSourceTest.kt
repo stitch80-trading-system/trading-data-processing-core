@@ -97,7 +97,7 @@ class IndicatorProcessorBufferedCloseDataSourceTest {
         store.init(context.getStateStoreContext(), store)
         context.addStateStore(store)
 
-        val processor = IndicatorProcessor(appConfig = AppConfig.load())
+        val processor = IndicatorProcessor(appConfig = AppConfig.load(), clock = TopologyHarness.CLOCK)
         processor.init(context)
 
         // Bar 1: buffered only — no candle is buffered yet, so bufferAndDetectClose cannot
