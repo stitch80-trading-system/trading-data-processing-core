@@ -49,7 +49,7 @@ class RegistryConfigResolverTest {
         // registry sets the SAME field to the SAME value as the HOCON symbol override (the
         // previous version of this test) cannot tell "layered over the full chain" apart from
         // "layered over just the interval layer" apart from "registry ignored entirely" -- all
-        // three produce ADX. This is the fixture shape that let the Critical through review.
+        // three produce ADX. This is the fixture shape that let the fallback defect go unnoticed.
         val resolver = registryResolverWith("XYZ:GOLD:1d" to """{"cooldown":{"cooldown_bars":5}}""")
         val cfg = resolver.emaWaveConfigFor("XYZ:GOLD", "1d")
         assertEquals("ADX", cfg.regimeFilter.mode)                // from XYZ:GOLD's own HOCON override
@@ -62,7 +62,7 @@ class RegistryConfigResolverTest {
     fun `an empty override object yields exactly the hocon result for that symbol`() {
         // BTCUSDT:1d (the previous version of this test) has no HOCON symbol override, so "fell
         // back to the right chain" and "fell back to bare defaults" look identical for it -- this
-        // is exactly the fixture coincidence that let the Critical through review. XYZ:GOLD:1d
+        // is exactly the fixture coincidence that let the fallback defect go unnoticed. XYZ:GOLD:1d
         // DOES have one (regime-filter.mode=ADX): an empty registry override ("{}", the common
         // case -- 216 of 222 real registry records carry it) must still resolve to THAT, not to
         // bare defaults. Before the fix this returned "NONE".

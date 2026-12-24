@@ -32,7 +32,7 @@
     {
       "name": "signalType",
       "type": "string",
-      "doc": "Signal origin: DIVERGENCE, HIDDEN_DIVERGENCE, or MOMENTUM"
+      "doc": "Entry trigger that produced the signal, e.g. EMA21_CONFLUENCE"
     },
     {
       "name": "closePrice",
@@ -79,7 +79,7 @@
       "name": "signalSource",
       "type": ["null", "string"],
       "default": null,
-      "doc": "Signal source strategy: DIVERGENCE_MOMENTUM or EMA_WAVE"
+      "doc": "Signal source strategy: EMA_WAVE"
     }
   ]
 }

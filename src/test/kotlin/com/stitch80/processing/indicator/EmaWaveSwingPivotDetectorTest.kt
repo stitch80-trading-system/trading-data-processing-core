@@ -7,7 +7,7 @@ import org.assertj.core.api.Assertions.assertThat
 import org.junit.jupiter.api.Test
 
 /**
- * F11: RECENT_SWING used to scan D+M's `pivotCandleBuffer` — the last few RAW candles, never
+ * F11: RECENT_SWING used to scan a buffer holding the last few RAW candles, never
  * confirmed as actual pivots. These tests pin the fix: [EmaWaveSwingPivotDetector] only ever
  * records a swing low/high once `swingConfirmBars` bars have closed on BOTH sides of it, and the
  * confirmed-pivot lists it builds cannot grow without bound.

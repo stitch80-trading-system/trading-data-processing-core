@@ -12,12 +12,11 @@ private val logger = KotlinLogging.logger {}
  *
  * Historical data loaded from external APIs often uses wall-clock timestamps
  * (the time the record was produced to Kafka), which are all approximately the same.
- * This causes Kafka Streams to process records in arbitrary order across partitions,
- * breaking the cross-interval state lookups needed for the HTF veto filter.
+ * This causes Kafka Streams to process records in arbitrary order across partitions.
  *
  * By extracting closeTime from the Avro payload, records are processed in correct
  * chronological order: a 4H candle closing at 08:00 is processed before a 1H candle
- * closing at 09:00, ensuring the state store always has up-to-date HTF indicator values.
+ * closing at 09:00.
  */
 class CandleTimestampExtractor : TimestampExtractor {
 

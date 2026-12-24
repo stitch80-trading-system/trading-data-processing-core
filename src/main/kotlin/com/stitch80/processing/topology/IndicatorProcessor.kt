@@ -5,14 +5,17 @@ import com.stitch80.processing.config.ConfigResolver
 import com.stitch80.processing.config.EmaWaveConfig
 import com.stitch80.processing.config.HoconConfigResolver
 import com.stitch80.processing.indicator.*
+import com.stitch80.processing.metrics.ProcessingMetrics
+import com.stitch80.processing.metrics.SkipReason
 import com.stitch80.processing.serialization.CandleInput
 import com.stitch80.processing.serialization.KlineMapper
 import com.stitch80.processing.signal.EmaWaveSignalDetector
 import com.stitch80.processing.signal.SignalResult
 import com.stitch80.processing.state.EmaWaveSwingCandle
 import com.stitch80.processing.state.IndicatorState
-import io.micrometer.core.instrument.Counter
+import java.time.Clock
 import java.time.Instant
+import java.util.concurrent.TimeUnit
 import mu.KotlinLogging
 import org.apache.avro.generic.GenericRecord
 import org.apache.kafka.streams.processor.api.Processor
@@ -38,14 +41,16 @@ class IndicatorProcessor(
     private val signalsSinkName: String? = SIGNALS_SINK_NAME,
     private val maxSignalAgeMs: Long = Long.MAX_VALUE,
     private val resetOnWarmup: Boolean = false,
-    private val htfStateMissingCounter: Counter? = null,
     /**
      * Where EMA Wave config comes from. Defaulted to the pre-Phase-4 [HoconConfigResolver] over
      * this SAME [appConfig] -- which still supplies [atrCalc] and [appConfig.indicators]
      * regardless of which resolver is active -- so every existing caller (including the golden-
      * file test) constructs this processor and exercises the identical resolution path.
      */
-    private val configResolver: ConfigResolver = HoconConfigResolver(appConfig)
+    private val configResolver: ConfigResolver = HoconConfigResolver(appConfig),
+    private val metrics: ProcessingMetrics? = null,
+    /** Wall-clock time, against which candle open times are checked. */
+    private val clock: Clock = Clock.systemUTC()
 ) : Processor<String, GenericRecord, String, GenericRecord> {
 
     private lateinit var context: ProcessorContext<String, GenericRecord>
@@ -78,19 +83,24 @@ class IndicatorProcessor(
      */
     private var detectorsGeneration = -1L
 
-    /**
-     * Tracks keys where warmup candles should be skipped (real-time mode only).
-     * When warmup runs but the state store already has state for a key,
-     * subsequent warmup candles for that key are skipped to preserve
-     * the long-accumulated indicator state.
-     */
-    private val warmupSkipKeys = mutableSetOf<String>()
+    private val staleWarnings = WarningThrottle()
+    private val gapWarnings = WarningThrottle()
+    private val invalidTimeWarnings = WarningThrottle()
 
-    /**
-     * HTF keys already warned about missing state — first miss per key logs WARN,
-     * repeats log DEBUG. Cleared when the state appears so a later regression warns again.
-     */
-    private val warnedHtfKeys = mutableSetOf<String>()
+    /** Lets one warning through per interval and counts the occurrences it stands for. */
+    private class WarningThrottle {
+        private var lastAtMs = 0L
+        private var pending = 0L
+
+        /** Records one occurrence. Returns how many to report now, or null to stay quiet. */
+        fun record(): Long? {
+            pending++
+            val now = System.currentTimeMillis()
+            if (now - lastAtMs < WARNING_INTERVAL_MS) return null
+            lastAtMs = now
+            return pending.also { pending = 0 }
+        }
+    }
 
     private fun detectorsFor(symbol: String, interval: String): IntervalDetectors {
         val currentGeneration = configResolver.generation()
@@ -132,6 +142,8 @@ class IndicatorProcessor(
 
         /** Kafka header on the FIRST warmup candle per (symbol, interval) — triggers state reset. */
         const val RESET_STATE_HEADER = "X-Warmup-Reset"
+
+        private const val WARNING_INTERVAL_MS = 60_000L
     }
 
     override fun init(context: ProcessorContext<String, GenericRecord>) {
@@ -141,48 +153,116 @@ class IndicatorProcessor(
     }
 
     /**
-     * Determines whether a warmup candle should be skipped.
+     * Backtest mode: clears the series when [record] is the first candle of a warmup replay, so
+     * the replay rebuilds it from scratch.
      *
-     * Warmup candles carry X-Warmup header; the first candle per key also has X-Warmup-Reset.
-     * Behavior depends on resetOnWarmup flag:
-     *   resetOnWarmup=true  (backtest): clear state on X-Warmup-Reset, process all warmup candles
-     *   resetOnWarmup=false (realtime): skip warmup candles if state already exists (preserve accumulated state)
-     *
-     * @return true if the candle should be skipped (not processed)
+     * The real-time branch keeps accumulated state. Its warmup candles are ordinary candles there:
+     * those already processed are dropped as stale, and any the series missed are caught up.
      */
-    private fun shouldSkipForWarmup(record: Record<String, GenericRecord>, stateKey: String): Boolean {
-        val isWarmup = record.headers().lastHeader(WARMUP_HEADER) != null
-        val isWarmupReset = record.headers().lastHeader(RESET_STATE_HEADER) != null
+    private fun resetIfRequested(record: Record<String, GenericRecord>, stateKey: String) {
+        if (!resetOnWarmup || record.headers().lastHeader(WARMUP_HEADER) == null) return
+        if (record.headers().lastHeader(RESET_STATE_HEADER) == null) return
 
-        if (!isWarmup) {
-            warmupSkipKeys.remove(stateKey)
-            return false
+        stateStore.delete(stateKey)
+        detectorsByKey.remove(stateKey)
+        logger.info { "Warmup reset: clearing state for $stateKey" }
+    }
+
+    /**
+     * Open time of the last candle processed as closed, or -1 if unknown. State saved without it
+     * still holds the time in the swing pivot window, unless EMA Wave was disabled.
+     */
+    private fun lastClosedOpenTime(state: IndicatorState): Long =
+        if (state.lastClosedOpenTime != -1L) state.lastClosedOpenTime
+        else state.emaWaveSwingCandleWindow.maxOfOrNull { it.openTime } ?: -1L
+
+    /**
+     * Counts a candle record dropped because it is a repeat or arrived out of order. A producer
+     * replays already processed warmup candles on every restart, so those do not warn.
+     */
+    private fun dropStale(candle: CandleInput, stateKey: String, record: Record<String, GenericRecord>) {
+        metrics?.skipped(SkipReason.STALE)?.increment()
+        logger.debug { "Dropping stale candle for $stateKey, openTime=${candle.openTime}, isClosed=${candle.isClosed}" }
+        if (record.headers().lastHeader(WARMUP_HEADER) != null) return
+
+        val dropped = staleWarnings.record() ?: return
+        logger.warn {
+            "Dropped $dropped repeated or out-of-order candle record(s) since the last warning, " +
+                "latest for $stateKey at openTime=${candle.openTime}"
         }
+    }
 
-        if (resetOnWarmup) {
-            // Backtest mode: reset state on first warmup candle, process all
-            if (isWarmupReset) {
-                stateStore.delete(stateKey)
-                detectorsByKey.remove(stateKey)
-                logger.info { "Warmup reset: clearing state for $stateKey" }
-            }
-            return false
+    /** Reports candles missing between the last processed one and [candle]. Changes nothing else. */
+    private fun observeGap(candle: CandleInput, stateKey: String, lastClosed: Long) {
+        val intervalMs = intervalMillis(candle.interval) ?: return
+        if (lastClosed == -1L || candle.openTime - lastClosed <= intervalMs) return
+
+        metrics?.candleGaps?.increment()
+        val gaps = gapWarnings.record() ?: return
+        logger.warn {
+            "Candles missing for $stateKey between openTime=$lastClosed and openTime=${candle.openTime} " +
+                "($gaps gap(s) since the last warning)"
         }
+    }
 
-        // Real-time mode: skip warmup if state already exists
-        if (isWarmupReset) {
-            if (stateStore[stateKey] != null) {
-                warmupSkipKeys.add(stateKey)
-                logger.info { "Warmup skip: state already seeded for $stateKey, skipping warmup candles" }
-                return true
-            }
-            warmupSkipKeys.remove(stateKey)
-            logger.info { "Warmup seed: no existing state for $stateKey, processing warmup candles" }
-            return false
+    /** Length of a fixed-length interval such as "5m" or "4h", or null if it cannot be determined. */
+    private fun intervalMillis(interval: String): Long? {
+        val unitMs = when (interval.lastOrNull()) {
+            'm' -> 60_000L
+            'h' -> 3_600_000L
+            'd' -> 86_400_000L
+            'w' -> 604_800_000L
+            else -> return null // months vary in length
         }
+        return interval.dropLast(1).toLongOrNull()?.takeIf { it > 0 }?.times(unitMs)
+    }
 
-        // Skip non-first warmup candles for already-seeded keys
-        return stateKey in warmupSkipKeys
+    /** The latest open time a candle can plausibly have now. */
+    private fun latestOpenTime(): Long = clock.millis() + appConfig.kafka.maxFutureSkewMs
+
+    /**
+     * A series only moves forward in time, so one record dated far ahead would make every real
+     * candle after it look stale. Such records, and ones with no usable times, are rejected.
+     */
+    private fun hasPlausibleTimes(candle: CandleInput): Boolean =
+        candle.openTime > 0 && candle.closeTime > candle.openTime && candle.openTime <= latestOpenTime()
+
+    private fun dropInvalidTime(candle: CandleInput, stateKey: String) {
+        metrics?.skipped(SkipReason.INVALID_TIME)?.increment()
+        logger.debug { "Dropping $stateKey candle, openTime=${candle.openTime}, closeTime=${candle.closeTime}" }
+
+        val dropped = invalidTimeWarnings.record() ?: return
+        logger.warn {
+            "Dropped $dropped candle record(s) with implausible times since the last warning, latest for " +
+                "$stateKey with openTime=${candle.openTime}, closeTime=${candle.closeTime}"
+        }
+    }
+
+    /**
+     * Loads a series' state, repairing positions in time that lie far in the future: left in
+     * place, they would block the series until its state was deleted. The margin is the wide
+     * `state-repair-skew-ms`, not the one for incoming records, because a host clock that runs
+     * behind makes recent, correct state look ahead, and discarding that would replay history.
+     */
+    private fun loadState(stateKey: String): IndicatorState? {
+        val state = stateStore[stateKey] ?: return null
+        val latest = clock.millis() + appConfig.kafka.stateRepairSkewMs
+        val lastClosed = lastClosedOpenTime(state)
+        val buffered = state.bufferedCandleOpenTime
+        if (lastClosed <= latest && buffered <= latest) return state
+
+        logger.warn {
+            "Ignoring stored times far in the future for $stateKey: last processed openTime=$lastClosed, " +
+                "buffered openTime=$buffered"
+        }
+        if (lastClosed > latest) {
+            state.lastClosedOpenTime = -1
+            state.emaWaveSwingCandleWindow.removeAll { it.openTime > latest }
+        }
+        if (buffered > latest) state.bufferedCandleOpenTime = -1
+        // Saved at once: the record being processed may not write the state.
+        stateStore.put(stateKey, state)
+        return state
     }
 
     override fun process(record: Record<String, GenericRecord>) {
@@ -191,10 +271,20 @@ class IndicatorProcessor(
             candle = KlineMapper.fromGenericRecord(record.value())
         } catch (e: Exception) {
             logger.error(e) { "Failed to parse candle record: ${record.value()}" }
+            metrics?.skipped(SkipReason.UNPARSEABLE)?.increment()
             return
         }
 
         val stateKey = "${candle.symbol}:${candle.interval}"
+
+        // Before either path, so that a rejected record touches neither the state nor the buffer.
+        if (!hasPlausibleTimes(candle)) {
+            // A warmup reset is a property of the replay, not of this candle: losing it would make
+            // every following candle of the replay stale.
+            resetIfRequested(record, stateKey)
+            dropInvalidTime(candle, stateKey)
+            return
+        }
 
         // === REGISTRY MEMBERSHIP (Phase 4) ===
         // Checked here, before either path below, so an unregistered symbol never even enters
@@ -210,6 +300,7 @@ class IndicatorProcessor(
         val isKnownMember = configResolver.isKnown(candle.symbol, candle.interval)
         if (appConfig.registry.enforceMembership && !isKnownMember) {
             logger.debug { "Dropping candle for unregistered $stateKey (registry membership enforced)" }
+            metrics?.skipped(SkipReason.UNREGISTERED)?.increment()
             return
         }
 
@@ -228,7 +319,18 @@ class IndicatorProcessor(
      * closed and gets processed through the full indicator pipeline.
      */
     private fun bufferAndDetectClose(candle: CandleInput, stateKey: String, record: Record<String, GenericRecord>) {
-        val state = stateStore[stateKey] ?: IndicatorState()
+        // Before the state is loaded: this method writes the loaded object back, which would
+        // otherwise restore everything the reset cleared.
+        resetIfRequested(record, stateKey)
+        val state = loadState(stateKey) ?: IndicatorState()
+
+        // An update for a candle already processed, or older than the buffered one, must neither
+        // replace the buffer nor count as the close of it.
+        val olderThanBuffer = state.bufferedCandleOpenTime != -1L && candle.openTime < state.bufferedCandleOpenTime
+        if (olderThanBuffer || candle.openTime <= lastClosedOpenTime(state)) {
+            dropStale(candle, stateKey, record)
+            return
+        }
 
         // Detect close: new openTime means previous candle is finalized
         if (state.bufferedCandleOpenTime != -1L && state.bufferedCandleOpenTime != candle.openTime) {
@@ -251,7 +353,10 @@ class IndicatorProcessor(
                 dataSource = state.bufferedCandleDataSource,
             )
             // Process the now-closed candle through the full indicator pipeline
-            processClosedCandle(closedCandle, stateKey, record, existingState = state)
+            // The incoming record is stamped with the next candle's time, so restamp it.
+            // State saved by an earlier version can buffer a close time that would now be rejected.
+            val closedAt = closedCandle.closeTime.takeIf { it > closedCandle.openTime } ?: record.timestamp()
+            processClosedCandle(closedCandle, stateKey, record.withTimestamp(closedAt), existingState = state)
         }
 
         // Buffer current candle (overwrite with latest values)
@@ -282,10 +387,26 @@ class IndicatorProcessor(
         existingState: IndicatorState? = null,
     ) {
         // === WARMUP HANDLING ===
-        if (shouldSkipForWarmup(record, stateKey)) return
+        resetIfRequested(record, stateKey)
+
+        val startedAt = System.nanoTime()
 
         // Load or create state
-        val state = existingState ?: stateStore[stateKey] ?: IndicatorState()
+        val state = existingState ?: loadState(stateKey) ?: IndicatorState()
+
+        // Each candle is processed once and in order.
+        val lastClosed = lastClosedOpenTime(state)
+        if (lastClosed != -1L && candle.openTime <= lastClosed) {
+            dropStale(candle, stateKey, record)
+            return
+        }
+        observeGap(candle, stateKey, lastClosed)
+        state.lastClosedOpenTime = candle.openTime
+        // A closed candle supersedes a buffered partial of itself or of an earlier one.
+        if (state.bufferedCandleOpenTime != -1L && candle.openTime >= state.bufferedCandleOpenTime) {
+            state.bufferedCandleOpenTime = -1
+        }
+
         state.barIndex++
 
         // === COMPUTE INDICATORS ===
@@ -337,7 +458,8 @@ class IndicatorProcessor(
         }
 
         // === EMA WAVE TRAILING SL & POSITION MANAGEMENT ===
-        emaWaveSignal = updateEmaWavePosition(emaWaveSignal, candle, state, detectors.emaWaveConfig)
+        // A reversal bar can yield two signals: the old position's exit, then the new entry.
+        val signals = updateEmaWavePosition(emaWaveSignal, candle, state, detectors.emaWaveConfig)
 
         // === UPDATE PREVIOUS CANDLE STATE (for next iteration's confirmation filters) ===
         state.prevOpen = candle.open
@@ -349,27 +471,46 @@ class IndicatorProcessor(
         stateStore.put(stateKey, state)
 
         // === BUILD ENRICHED OUTPUT ===
-        val enriched = EnrichedRecordBuilder.build(candle, state, emaWaveSignal)
+        // One enriched record per candle, plus a preceding one for an exit on a reversal bar.
+        for (signal in signals) {
+            val enriched = EnrichedRecordBuilder.build(candle, state, signal)
 
-        // Forward enriched record to the configured enriched sink (all candles)
-        context.forward(Record(record.key(), enriched, record.timestamp()), enrichedSinkName)
+            // Forward enriched record to the configured enriched sink (all candles)
+            context.forward(Record(record.key(), enriched, record.timestamp()), enrichedSinkName)
 
-        // Forward EMA Wave signal to signals-sink (only when forward-signals is enabled)
-        if (detectors.emaWaveConfig.forwardSignals) {
-            forwardSignal(emaWaveSignal, candle, record)
+            // Forward EMA Wave signal to signals-sink (only when forward-signals is enabled)
+            if (detectors.emaWaveConfig.forwardSignals) {
+                forwardSignal(signal, candle, record)
+            }
+
+            logSignal(signal, candle, state)
+            recordSignal(signal)
         }
 
-        logSignal(emaWaveSignal, candle, state)
+        metrics?.candlesProcessed?.increment()
+        metrics?.processingTime?.record(System.nanoTime() - startedAt, TimeUnit.NANOSECONDS)
+    }
+
+    private fun recordSignal(signal: SignalResult) {
+        val meters = metrics ?: return
+        if (signal.signal == null) return
+        meters.signalsGenerated.increment()
+        when (signal.signal) {
+            "BUY" -> meters.buySignals.increment()
+            "SELL" -> meters.sellSignals.increment()
+        }
     }
 
     /** Forwards signal to signals-sink when BUY/SELL detected, sink configured, and candle is recent. */
     private fun forwardSignal(signal: SignalResult, candle: CandleInput, record: Record<String, GenericRecord>) {
         if (signal.signal == null || signalsSinkName == null) return
 
-        val signalAge = System.currentTimeMillis() - candle.closeTime
-        if (signalAge > maxSignalAgeMs) {
+        val signalAge = clock.millis() - candle.closeTime
+        // A close time ahead of the clock is not a recent candle, so the age limit must not pass it.
+        val closesAhead = maxSignalAgeMs != Long.MAX_VALUE && signalAge < -appConfig.kafka.maxFutureSkewMs
+        if (signalAge > maxSignalAgeMs || closesAhead) {
             logger.debug {
-                "Signal suppressed (age ${signalAge}ms > max ${maxSignalAgeMs}ms): " +
+                "Signal suppressed (age ${signalAge}ms, max ${maxSignalAgeMs}ms): " +
                         "${signal.signal} for ${candle.symbol}:${candle.interval}"
             }
             return
@@ -461,38 +602,99 @@ class IndicatorProcessor(
         slPrice?.let { abs(entryPrice - it) / entryPrice * 100.0 }
 
     /**
-     * Manages EMA Wave position tracking and trailing stop-loss.
+     * Manages EMA Wave position tracking. Called on EVERY bar (not just signal bars).
      *
-     * Called on EVERY bar (not just signal bars). Handles:
-     * 1. Opening new positions when entry signals fire
-     * 2. Updating highest-high / lowest-low since entry
-     * 3. Computing and updating trailing SL based on configured strategy
-     * 4. Emitting EXIT signals when trailing SL is hit
+     * An entry signal first evaluates the open position on this bar like any other, whatever
+     * its direction, and only then replaces it. An opposite signal closes a surviving position.
+     *
+     * @return the signals to emit for this bar, in order: normally just one, which may carry no
+     *   signal at all; an exit followed by the entry when the bar both closes and opens a position
      */
     private fun updateEmaWavePosition(
         emaWaveSignal: SignalResult,
         candle: CandleInput,
         state: IndicatorState,
         config: EmaWaveConfig
-    ): SignalResult {
-        val trailConfig = config.trailingSl
-
-        // --- Handle new entry signal: open/update position ---
-        if (emaWaveSignal.signal == "BUY" || emaWaveSignal.signal == "SELL") {
-            state.emaWaveActivePosition = if (emaWaveSignal.signal == "BUY") "LONG" else "SHORT"
-            state.emaWaveEntryPrice = candle.close
-            state.emaWaveHighestHighSinceEntry = candle.high
-            state.emaWaveLowestLowSinceEntry = candle.low
-            state.emaWaveInitialSlPrice = emaWaveSignal.slPrice ?: Double.NaN
-            state.emaWaveCurrentTrailSl = emaWaveSignal.slPrice ?: Double.NaN
-            return emaWaveSignal // Return the original BUY/SELL signal
+    ): List<SignalResult> {
+        val entrySide = when (emaWaveSignal.signal) {
+            "BUY" -> "LONG"
+            "SELL" -> "SHORT"
+            else -> return listOf(trailEmaWavePosition(candle, state, config) ?: emaWaveSignal)
         }
 
-        // --- No active position → nothing to trail ---
-        if (state.emaWaveActivePosition == "NONE") return emaWaveSignal
-        if (state.emaWaveEntryPrice.isNaN()) return emaWaveSignal
+        var exit = trailEmaWavePosition(candle, state, config)
+        // Exits are only emitted while a trailing stop is configured.
+        val reversed = state.emaWaveActivePosition != "NONE" && state.emaWaveActivePosition != entrySide
+        if (exit == null && reversed && config.trailingSl.strategy != "NONE") {
+            exit = SignalResult(
+                signal = "EXIT_${state.emaWaveActivePosition}",
+                signalType = "REVERSAL",
+                signalSource = "EMA_WAVE"
+            )
+        }
 
-        // --- Update price extremes since entry ---
+        // --- Open the new position (replaces every field of the previous one) ---
+        state.emaWaveActivePosition = entrySide
+        state.emaWaveEntryPrice = candle.close
+        // Entry is at the close: the rest of this bar's range happened before the position existed.
+        state.emaWaveHighestHighSinceEntry = candle.close
+        state.emaWaveLowestLowSinceEntry = candle.close
+        state.emaWaveInitialSlPrice = emaWaveSignal.slPrice ?: Double.NaN
+        state.emaWaveCurrentTrailSl = emaWaveSignal.slPrice ?: Double.NaN
+
+        return listOfNotNull(exit, emaWaveSignal)
+    }
+
+    /**
+     * Evaluates the open position against one bar, in this order:
+     * 1. Exit if the stop carried over from the previous bar is hit
+     * 2. Otherwise update highest-high / lowest-low since entry
+     * 3. Compute the trailing SL for the next bar based on the configured strategy
+     *
+     * @return the exit signal, or null if the position survived or there is none
+     */
+    private fun trailEmaWavePosition(
+        candle: CandleInput,
+        state: IndicatorState,
+        config: EmaWaveConfig
+    ): SignalResult? {
+        val trailConfig = config.trailingSl
+
+        // --- No active position → nothing to trail ---
+        if (state.emaWaveActivePosition == "NONE") return null
+        if (state.emaWaveEntryPrice.isNaN()) return null
+
+        // --- Test this bar against the stop carried over from the previous bar ---
+        // The stop must not be moved first: that would use this bar's high/low to place a stop
+        // which the same bar is then tested against (intrabar look-ahead).
+        if (trailConfig.strategy != "NONE" && !state.emaWaveCurrentTrailSl.isNaN()) {
+            val slHit = when (state.emaWaveActivePosition) {
+                "LONG" -> candle.low <= state.emaWaveCurrentTrailSl
+                "SHORT" -> candle.high >= state.emaWaveCurrentTrailSl
+                else -> false
+            }
+
+            if (slHit) {
+                val exitSignal = if (state.emaWaveActivePosition == "LONG") "EXIT_LONG" else "EXIT_SHORT"
+                val exitType = "TRAILING_SL_${trailConfig.strategy}"
+                // A bar that opens beyond the stop fills at the open, the first price available.
+                val stop = state.emaWaveCurrentTrailSl
+                val fillPrice = if (state.emaWaveActivePosition == "LONG") minOf(candle.open, stop)
+                else maxOf(candle.open, stop)
+
+                // Reset position state
+                resetEmaWavePosition(state)
+
+                return SignalResult(
+                    signal = exitSignal,
+                    signalType = exitType,
+                    signalSource = "EMA_WAVE",
+                    slPrice = fillPrice
+                )
+            }
+        }
+
+        // --- The position survived: update price extremes since entry ---
         if (!state.emaWaveHighestHighSinceEntry.isNaN()) {
             state.emaWaveHighestHighSinceEntry = maxOf(state.emaWaveHighestHighSinceEntry, candle.high)
         }
@@ -501,9 +703,9 @@ class IndicatorProcessor(
         }
 
         // --- Skip trailing SL computation if strategy is NONE ---
-        if (trailConfig.strategy == "NONE") return emaWaveSignal
+        if (trailConfig.strategy == "NONE") return null
 
-        // --- Compute candidate trailing SL ---
+        // --- Compute the trailing SL for the NEXT bar ---
         val candidateSl = computeTrailingSl(state, config)
         if (!candidateSl.isNaN() && !state.emaWaveCurrentTrailSl.isNaN()) {
             // Only move SL in favorable direction (never widen the stop)
@@ -520,32 +722,7 @@ class IndicatorProcessor(
             state.emaWaveCurrentTrailSl = candidateSl
         }
 
-        // --- Check if trailing SL is hit ---
-        if (state.emaWaveCurrentTrailSl.isNaN()) return emaWaveSignal
-
-        val slHit = when (state.emaWaveActivePosition) {
-            "LONG" -> candle.low <= state.emaWaveCurrentTrailSl
-            "SHORT" -> candle.high >= state.emaWaveCurrentTrailSl
-            else -> false
-        }
-
-        if (slHit) {
-            val exitSignal = if (state.emaWaveActivePosition == "LONG") "EXIT_LONG" else "EXIT_SHORT"
-            val exitType = "TRAILING_SL_${trailConfig.strategy}"
-            val exitSlPrice = state.emaWaveCurrentTrailSl
-
-            // Reset position state
-            resetEmaWavePosition(state)
-
-            return SignalResult(
-                signal = exitSignal,
-                signalType = exitType,
-                signalSource = "EMA_WAVE",
-                slPrice = exitSlPrice
-            )
-        }
-
-        return emaWaveSignal
+        return null
     }
 
     /**

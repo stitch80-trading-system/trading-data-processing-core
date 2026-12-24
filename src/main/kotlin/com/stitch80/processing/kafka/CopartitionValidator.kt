@@ -9,16 +9,13 @@ import java.util.regex.Pattern
 private val logger = KotlinLogging.logger {}
 
 /**
- * Guards the co-partitioning invariant the HTF veto depends on.
+ * Checks that all kline topics of one symbol have the same partition count.
  *
- * IndicatorProcessor keeps per-(symbol:interval) state in a task-local store and reads
- * higher-timeframe state for the SAME symbol from that store. Kafka Streams assigns
- * partition N of every pattern-matched topic to task N, and the producers key records
- * by symbol — so a symbol's lower- and higher-TF records meet in one task only when all
- * of that symbol's kline topics have the SAME partition count. Kafka does not enforce
- * this for pattern subscriptions; a drifted topic (e.g. broker-auto-created with 1
- * partition) silently disables the veto, because the missing HTF state just passes
- * signals through.
+ * Kafka Streams assigns partition N of every pattern-matched topic to task N, and the producers
+ * key records by symbol, so equal counts keep all intervals of a symbol in one task. This was
+ * required by a higher-timeframe veto that read another interval's state from the task-local
+ * store. The veto has been removed; the check remains and still fails startup on a mismatch.
+ * Kafka does not enforce equal counts for pattern subscriptions.
  *
  * Topics are grouped by name minus the trailing ".<interval>" segment
  * (raw.binance.klines.btcusdt.4h → group raw.binance.klines.btcusdt); partition counts
@@ -26,8 +23,7 @@ private val logger = KotlinLogging.logger {}
  * exchanges) — those never share state.
  *
  * Limitation: this runs at startup, so topics created later (regex subscription picks
- * them up within metadata.max.age.ms) are not re-checked. The htf-veto missing-state
- * metric in IndicatorProcessor covers runtime detection.
+ * them up within metadata.max.age.ms) are not re-checked.
  */
 object CopartitionValidator {
 
@@ -78,8 +74,8 @@ object CopartitionValidator {
 
             val violations = findViolations(counts, patterns)
             check(violations.isEmpty()) {
-                "Co-partitioning check failed — the HTF veto would silently stop working " +
-                        "for the affected symbols:\n" + violations.joinToString("\n") +
+                "Co-partitioning check failed — partition counts differ between topics that " +
+                        "must be co-partitioned:\n" + violations.joinToString("\n") +
                         "\nAlign the partition counts of each symbol's kline topics " +
                         "(or set COPARTITION_CHECK=false to bypass at your own risk)."
             }

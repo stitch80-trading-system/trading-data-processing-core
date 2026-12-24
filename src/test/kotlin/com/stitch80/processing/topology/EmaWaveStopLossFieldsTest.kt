@@ -60,7 +60,7 @@ class EmaWaveStopLossFieldsTest {
         }
     }
 
-    // ── Pipeline plumbing (same pattern as EmaWaveGoldenFileTest / IndicatorProcessorHtfObservabilityTest) ──────
+    // ── Pipeline plumbing (same pattern as EmaWaveGoldenFileTest) ──────
 
     private fun runPipeline(config: AppConfig): List<Row> {
         val props = Properties().apply {

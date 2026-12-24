@@ -9,14 +9,10 @@ import com.stitch80.processing.state.IndicatorState
  * Maintains EMA Wave's own confirmed swing-pivot history, used by the RECENT_SWING initial
  * stop-loss strategy (see [EmaWaveStopLossCalculator.recentSwing]).
  *
- * Defect F11: RECENT_SWING used to scan `state.pivotCandleBuffer`, a rolling window of the last
- * few RAW candles maintained by Divergence+Momentum's `PivotDetector` (constructed from
- * `signal.divergence` — a different strategy's config). "Nearest swing beyond the ribbon" was
- * really "extreme high/low among the last few raw candles beyond the ribbon" — those candles
- * were never confirmed as actual pivots. D+M is also slated for deletion, which would have
- * silently emptied that buffer forever and degraded RECENT_SWING to its ATR fallback on every
- * bar. This tracker is owned by EMA Wave, configured by `ema-wave.stop-loss`, and has nothing
- * to do with D+M or [com.stitch80.processing.divergence.PivotDetector].
+ * Defect F11: RECENT_SWING used to scan a rolling window of the last few raw candles, which were
+ * never confirmed as pivots, so "nearest swing beyond the ribbon" was really the extreme high or
+ * low of recent bars. This tracker records confirmed pivots only and is configured by
+ * `ema-wave.stop-loss`.
  *
  * Confirmation rule: a bar is a **confirmed swing low** when its low is strictly lower than the
  * lows of the `swingConfirmBars` bars immediately before it AND the `swingConfirmBars` bars
@@ -25,9 +21,8 @@ import com.stitch80.processing.state.IndicatorState
  * `swingConfirmBars` bars fed to [detect] can never yet be confirmed, no matter how extreme
  * their high/low is.
  *
- * Reinterpretation of `swing-lookback`: before this fix it counted raw BARS back through
- * `pivotCandleBuffer`. Here it counts CONFIRMED PIVOTS back through
- * [IndicatorState.emaWaveConfirmedSwingLows] / [IndicatorState.emaWaveConfirmedSwingHighs] — see
+ * `swing-lookback` counts CONFIRMED PIVOTS (not bars) back through
+ * [IndicatorState.emaWaveConfirmedSwingLows] / [IndicatorState.emaWaveConfirmedSwingHighs] -- see
  * [EmaWaveStopLossCalculator.recentSwing], which does that lookback and selection.
  */
 class EmaWaveSwingPivotDetector(config: EmaWaveStopLossConfig) {

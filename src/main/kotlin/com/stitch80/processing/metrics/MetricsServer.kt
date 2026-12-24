@@ -27,16 +27,12 @@ class MetricsServer(private val config: MetricsConfig) {
     val registry = PrometheusMeterRegistry(PrometheusConfig.DEFAULT)
 
     // Application metrics
-    val candlesProcessed: Counter = registry.counter("processing.candles.total", "type", "processed")
-    val candlesSkipped: Counter = registry.counter("processing.candles.total", "type", "skipped")
-    val signalsGenerated: Counter = registry.counter("processing.signals.total")
-    val processingTime: Timer = registry.timer("processing.candle.duration")
-    val buySignals: Counter = registry.counter("processing.signals.generated", "signal", "BUY")
-    val sellSignals: Counter = registry.counter("processing.signals.generated", "signal", "SELL")
-
-    // Signals that passed the HTF veto unfiltered because the higher-TF state was absent.
-    // A sustained non-zero rate means the veto is silently disabled (co-partitioning drift).
-    val htfVetoMissingState: Counter = registry.counter("processing.htf_veto.missing_state")
+    val processing = ProcessingMetrics(registry)
+    val candlesProcessed: Counter get() = processing.candlesProcessed
+    val signalsGenerated: Counter get() = processing.signalsGenerated
+    val processingTime: Timer get() = processing.processingTime
+    val buySignals: Counter get() = processing.buySignals
+    val sellSignals: Counter get() = processing.sellSignals
 
     // Candles for a (symbol, interval) absent from -- or disabled in -- the instrument registry.
     // Incremented regardless of registry.enforce-membership; only enforcement actually drops the

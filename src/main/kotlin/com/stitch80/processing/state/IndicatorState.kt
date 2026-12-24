@@ -35,6 +35,14 @@ data class IndicatorState(
     var emaWaveSum34Low: Double = 0.0,
     var emaWaveSum8: Double = 0.0,
     var emaWaveSum21: Double = 0.0,
+    // The periods the EMAs above were built with (0 = not recorded), and the warmup count at which
+    // each started warming up. A start other than 0 means the EMA was re-seeded.
+    var emaWaveRibbonPeriod: Int = 0,
+    var emaWaveFastPeriod: Int = 0,
+    var emaWaveSlowPeriod: Int = 0,
+    var emaWaveRibbonSeedStart: Int = 0,
+    var emaWaveFastSeedStart: Int = 0,
+    var emaWaveSlowSeedStart: Int = 0,
 
     // === EMA Wave trend tracking ===
     var emaWaveBarsAboveRibbon: Int = 0,         // consecutive closes above EMA(34 High)
@@ -102,6 +110,9 @@ data class IndicatorState(
 
     // === Exit signal state ===
     var emaWaveBarsInsideRibbon: Int = 0,          // consecutive candles with close inside ribbon
+
+    // Open time of the last candle processed as closed; -1 if none was recorded.
+    var lastClosedOpenTime: Long = -1,
 
     // === Buffered candle for close detection ===
     // Hyperliquid sends isClosed=false on every update; the processing core
